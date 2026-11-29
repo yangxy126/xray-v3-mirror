@@ -66,6 +66,17 @@ cron(每 12h) ──► 查上游 releases/latest
 
 > geo 数据来自上游同源的 [XTLS/Xray-rules-dat](https://github.com/XTLS/Xray-rules-dat) `release` 分支，与官方发布包一致。
 
+## 直接下载（仓库是 public，无需 token）
+
+```bash
+# 最新正式版
+curl -LO https://github.com/yangxy126/xray-v3-mirror/releases/latest/download/Xray-linux-64-v3.zip
+curl -LO https://github.com/yangxy126/xray-v3-mirror/releases/latest/download/Xray-linux-64-v3.zip.sha256
+sha256sum -c Xray-linux-64-v3.zip.sha256
+```
+
+nightly 把 URL 里的 `latest` 换成 `download/nightly`。
+
 ## 验证
 
 ```bash
@@ -92,7 +103,7 @@ sha256sum -c Xray-linux-64-v3.zip.sha256
 
 1. **v3 是硬要求**：Haswell(2013)/Excavator(2015) 以下、或虚拟机 CPU 模型没暴露 AVX2 的，二进制会直接崩。只给自己用、且确定机器支持再上。
 2. **定时任务会被自动停用**：仓库连续 60 天没有提交活动，GitHub 会暂停 `schedule`。保持一次手动运行或偶尔提交即可（这是 GitHub 的既定行为，不是本仓库的 bug）。
-3. **私有仓库消耗 Actions 分钟数**：每次完整构建约 4 个 job × 1–2 分钟，一天 2 次，一个月约 100–200 分钟，2000 分钟/月的免费额度够用；public 仓库不计费。
+3. **Actions 计费**：public 仓库的标准 runner 不计分钟数；将来若改回 private，每次约 4 个 job × 1–2 分钟。
 4. **构建机是 `ubuntu-latest`**，全部交叉编译（`CGO_ENABLED=0`），不依赖目标平台。
 5. **许可证**：Xray-core 是 MPL-2.0，重新分发二进制需保留 `LICENSE`（工作流会自动打进包里），并保证对应源码可得（上游仓库 + 本仓库的构建脚本已满足）。Wintun 的许可证也一并打包。
 6. **构建参数与官方一致**：`-trimpath -buildvcs=false -gcflags="all=-l=4" -ldflags="-s -w -buildid="`，唯一区别就是 amd64 的 `GOAMD64`。
