@@ -69,16 +69,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # amd64 用 v3（AVX2/BMI/FMA）；arm64 保持 Go 默认 v8.0（兼容性最好）
+          # 只出 x64（amd64）包：linux / windows / macos / freebsd
           # darwin/amd64 用 v2：Intel Mac 本身都够，但 Rosetta 对 AVX2 支持不确定
-          - { goos: linux,   goarch: amd64, goamd64: v3, goarm: "",  ext: "",     asset: linux-64-v3 }
-          - { goos: linux,   goarch: arm64, goamd64: "", goarm: "",  ext: "",     asset: linux-arm64-v8 }
-          - { goos: linux,   goarch: arm,   goamd64: "", goarm: "7", ext: "",     asset: linux-arm32-v7 }
-          - { goos: windows, goarch: amd64, goamd64: v3, goarm: "",  ext: ".exe", asset: windows-64-v3 }
-          - { goos: windows, goarch: arm64, goamd64: "", goarm: "",  ext: ".exe", asset: windows-arm64-v8 }
-          - { goos: darwin,  goarch: amd64, goamd64: v2, goarm: "",  ext: "",     asset: macos-64-v2 }
-          - { goos: darwin,  goarch: arm64, goamd64: "", goarm: "",  ext: "",     asset: macos-arm64-v8 }
-          - { goos: freebsd, goarch: amd64, goamd64: v3, goarm: "",  ext: "",     asset: freebsd-64-v3 }
+          - { goos: linux,   goarch: amd64, goamd64: v3, goarm: "", ext: "",     asset: linux-64-v3 }
+          - { goos: windows, goarch: amd64, goamd64: v3, goarm: "", ext: ".exe", asset: windows-64-v3 }
+          - { goos: darwin,  goarch: amd64, goamd64: v2, goarm: "", ext: "",     asset: macos-64-v2 }
+          - { goos: freebsd, goarch: amd64, goamd64: v3, goarm: "", ext: "",     asset: freebsd-64-v3 }
     env:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}

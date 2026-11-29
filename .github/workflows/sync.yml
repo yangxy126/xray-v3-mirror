@@ -5,8 +5,8 @@ name: sync
 
 on:
   schedule:
-    # 每 6 小时一次（UTC）。想更快就改这里，例如 "*/30 * * * *"
-    - cron: "17 */6 * * *"
+    # 每 12 小时一次（UTC 00:17 / 12:17 = 北京时间 08:17 / 20:17）
+    - cron: "17 */12 * * *"
   workflow_dispatch:
     inputs:
       mode:

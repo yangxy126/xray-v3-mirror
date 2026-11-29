@@ -8,14 +8,14 @@
 ## 工作流程
 
 ```
-cron(每 6h) ──► 查上游 releases/latest
+cron(每 12h) ──► 查上游 releases/latest
                  │
                  ├─ 有新版正式 tag，且本仓库还没有该 release ──┐
                  │                                            │
                  └─ 没有新正式版 ──► 查 main HEAD ──► 变了？ ──┤
                                                               ▼
-                                              build.yml：8 台矩阵交叉编译
-                                              （amd64 = GOAMD64=v3）
+                                              build.yml：4 个 amd64 目标交叉编译
+                                              （linux/windows/freebsd = v3）
                                                               │
                                                               ▼
                                               打包 zip + sha256 → 发布 release
@@ -58,12 +58,8 @@ cron(每 6h) ──► 查上游 releases/latest
 | Release 资源 | 目标 | 架构级别 |
 | --- | --- | --- |
 | `Xray-linux-64-v3.zip` | linux/amd64 | **v3** |
-| `Xray-linux-arm64-v8.zip` | linux/arm64 | v8.0 |
-| `Xray-linux-arm32-v7.zip` | linux/armv7 | — |
 | `Xray-windows-64-v3.zip` | windows/amd64 | **v3** |
-| `Xray-windows-arm64-v8.zip` | windows/arm64 | v8.0 |
 | `Xray-macos-64-v2.zip` | darwin/amd64 | v2（Rosetta 兼容考虑） |
-| `Xray-macos-arm64-v8.zip` | darwin/arm64 | v8.0 |
 | `Xray-freebsd-64-v3.zip` | freebsd/amd64 | **v3** |
 
 每个 zip 旁边都有 `.sha256`。包内包含：`xray`（或 `xray.exe`）、`geoip.dat`、`geosite.dat`、`wintun.dll`（仅 Windows）、`LICENSE`、`LICENSE-Wintun.txt`、`README.txt`。
@@ -87,7 +83,7 @@ sha256sum -c Xray-linux-64-v3.zip.sha256
 ## 自定义
 
 - **只追正式版**：`sync.yml` 里把"追 main"那段删掉，或手动跑时选 `stable`。
-- **提高频率**：改 `cron`，如 `"*/30 * * * *"`。注意 GitHub 对高频 cron 有滥用判定，15–30 分钟比较稳妥。
+- **调整频率**：当前每 12 小时（UTC 00:17 / 12:17，即北京时间 08:17 / 20:17）检查一次；改 `cron` 即可，例如 `"17 3 * * *"`（每天一次）。注意 GitHub 对高频 cron 有滥用判定，15–30 分钟比较稳妥。
 - **加/减平台**：编辑 `build.yml` 的 `matrix.include`，一行一个目标。
 - **改成 v2（更兼容）**：把 amd64 那几行的 `goamd64: v3` 改成 `v2`，同时改 `asset` 名字和 README/说明里的文案。
 - **不要 nightly**：把 `sync.yml` 里 `tag=nightly` 那个分支删掉即可。
@@ -96,7 +92,7 @@ sha256sum -c Xray-linux-64-v3.zip.sha256
 
 1. **v3 是硬要求**：Haswell(2013)/Excavator(2015) 以下、或虚拟机 CPU 模型没暴露 AVX2 的，二进制会直接崩。只给自己用、且确定机器支持再上。
 2. **定时任务会被自动停用**：仓库连续 60 天没有提交活动，GitHub 会暂停 `schedule`。保持一次手动运行或偶尔提交即可（这是 GitHub 的既定行为，不是本仓库的 bug）。
-3. **私有仓库消耗 Actions 分钟数**：每次完整构建约 8 个 job × 1–2 分钟，一天 4 次也就几十到一百多分钟，2000 分钟/月的免费额度够用；public 仓库不计费。
+3. **私有仓库消耗 Actions 分钟数**：每次完整构建约 4 个 job × 1–2 分钟，一天 2 次，一个月约 100–200 分钟，2000 分钟/月的免费额度够用；public 仓库不计费。
 4. **构建机是 `ubuntu-latest`**，全部交叉编译（`CGO_ENABLED=0`），不依赖目标平台。
 5. **许可证**：Xray-core 是 MPL-2.0，重新分发二进制需保留 `LICENSE`（工作流会自动打进包里），并保证对应源码可得（上游仓库 + 本仓库的构建脚本已满足）。Wintun 的许可证也一并打包。
 6. **构建参数与官方一致**：`-trimpath -buildvcs=false -gcflags="all=-l=4" -ldflags="-s -w -buildid="`，唯一区别就是 amd64 的 `GOAMD64`。
