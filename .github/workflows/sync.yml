@@ -1,0 +1,115 @@
+name: sync
+
+# 定时轮询上游，发现新版本就调用 build.yml 编译发布。
+# GitHub 不支持跨仓库的 push 触发，所以只能轮询（cron 最小粒度 5 分钟）。
+
+on:
+  schedule:
+    # 每 6 小时一次（UTC）。想更快就改这里，例如 "*/30 * * * *"
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "auto=先追正式版再追 main；stable=只追正式版；nightly=强制构建 main"
+        type: choice
+        options:
+          - auto
+          - stable
+          - nightly
+        default: auto
+
+permissions:
+  contents: write
+
+# 防止两个 run 同时改 release
+concurrency:
+  group: xray-sync
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+      ref: ${{ steps.decide.outputs.ref }}
+      tag: ${{ steps.decide.outputs.tag }}
+      title: ${{ steps.decide.outputs.title }}
+      prerelease: ${{ steps.decide.outputs.prerelease }}
+    steps:
+      - name: Decide what to build
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          UP=XTLS/Xray-core
+          MODE="${INPUT_MODE:-auto}"
+          echo "mode requested: $MODE"
+
+          none() {
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "nothing to do"
+            exit 0
+          }
+
+          # 上游最新正式版（不含 prerelease / draft）。网络抖动时按"没有新版"处理，宁可不编也不误编
+          STABLE_TAG=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN:-}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${UP}/releases/latest" 2>/dev/null \
+            | jq -r '.tag_name // empty' || true)
+          MAIN_SHA=$(git ls-remote "https://github.com/${UP}.git" refs/heads/main 2>/dev/null | cut -f1 || true)
+          echo "upstream stable=${STABLE_TAG:-none} main=${MAIN_SHA:-none}"
+
+          # 1) 正式版优先：本仓库还没有同名 release 就构建
+          if [ "$MODE" != "nightly" ] && [ -n "$STABLE_TAG" ] \
+             && ! gh release view "$STABLE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            {
+              echo "mode=stable"
+              echo "ref=${STABLE_TAG}"
+              echo "tag=${STABLE_TAG}"
+              echo "title=${STABLE_TAG} (unofficial, GOAMD64=v3)"
+              echo "prerelease=false"
+            } >> "$GITHUB_OUTPUT"
+            echo "will build stable ${STABLE_TAG}"
+            exit 0
+          fi
+
+          if [ "$MODE" = "stable" ]; then
+            none
+          fi
+
+          # 2) 追 main：和 nightly release 里记录的 commit 比较
+          CUR=""
+          if gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            CUR=$(gh release view nightly --repo "$GITHUB_REPOSITORY" --json body --jq '.body' 2>/dev/null \
+              | sed -n 's/.*upstream-commit: \([0-9a-f]\{7,40\}\).*/\1/p' | head -1 || true)
+          fi
+          echo "nightly built commit=${CUR:-none}"
+
+          if [ -n "$MAIN_SHA" ] && { [ "$MODE" = "nightly" ] || [ "$MAIN_SHA" != "$CUR" ]; }; then
+            {
+              echo "mode=nightly"
+              echo "ref=main"
+              echo "tag=nightly"
+              echo "title=nightly ${MAIN_SHA:0:7} (unofficial, GOAMD64=v3)"
+              echo "prerelease=true"
+            } >> "$GITHUB_OUTPUT"
+            echo "will build nightly ${MAIN_SHA:0:7}"
+            exit 0
+          fi
+
+          none
+
+  build:
+    needs: check
+    if: needs.check.outputs.mode != 'none'
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      upstream_ref: ${{ needs.check.outputs.ref }}
+      release_tag: ${{ needs.check.outputs.tag }}
+      version_label: ${{ needs.check.outputs.title }}
+      prerelease: ${{ needs.check.outputs.prerelease == 'true' }}

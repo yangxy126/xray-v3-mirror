@@ -1,0 +1,7 @@
+dist/
+upstream/
+*.zip
+*.zip.sha256
+*.exe
+xray
+.DS_Store

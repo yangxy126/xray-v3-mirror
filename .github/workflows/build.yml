@@ -1,0 +1,220 @@
+name: build
+
+# 可复用工作流：由 sync.yml 调用。
+# 职责：拉取上游指定 ref -> 矩阵编译（amd64 用 GOAMD64=v3）-> 打包 -> 发布 release。
+
+on:
+  workflow_call:
+    inputs:
+      upstream_ref:
+        description: "XTLS/Xray-core 的 tag 或分支名"
+        required: true
+        type: string
+      release_tag:
+        description: "本仓库要创建/更新的 release tag"
+        required: true
+        type: string
+      version_label:
+        description: "release 标题"
+        required: true
+        type: string
+      prerelease:
+        description: "是否标记为 prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: XTLS/Xray-core
+  RULES_REPO: XTLS/Xray-rules-dat
+
+jobs:
+  # 先把与架构无关的公共资源取一次，避免 8 个矩阵任务各下载一遍
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch geo data and wintun
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p common
+          base="https://raw.githubusercontent.com/${RULES_REPO}/release"
+          # 与上游发布包同源：Xray-rules-dat 的 release 分支
+          curl -fsSL --retry 3 --retry-delay 5 "$base/geoip/geoip-lite.dat" -o common/geoip.dat
+          curl -fsSL --retry 3 --retry-delay 5 "$base/geosite/geosite.dat"    -o common/geosite.dat
+          # wintun 只影响 Windows 的 TUN 模式，下载失败时降级而不是整体失败
+          if curl -fsSL --retry 3 --retry-delay 5 "https://www.wintun.net/builds/wintun-0.14.1.zip" -o /tmp/wintun.zip; then
+            unzip -q /tmp/wintun.zip -d /tmp/wintun
+            cp "$(find /tmp/wintun -path '*amd64/wintun.dll' | head -1)" common/wintun-amd64.dll
+            cp "$(find /tmp/wintun -path '*arm64/wintun.dll' | head -1)" common/wintun-arm64.dll
+            find /tmp/wintun -maxdepth 2 -name 'LICENSE*' -exec cp {} common/LICENSE-Wintun.txt \; || true
+          else
+            echo "::warning::wintun 下载失败，Windows 包将不含 wintun.dll"
+          fi
+          ls -l common
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: common-assets
+          path: common/
+          retention-days: 7
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # amd64 用 v3（AVX2/BMI/FMA）；arm64 保持 Go 默认 v8.0（兼容性最好）
+          # darwin/amd64 用 v2：Intel Mac 本身都够，但 Rosetta 对 AVX2 支持不确定
+          - { goos: linux,   goarch: amd64, goamd64: v3, goarm: "",  ext: "",     asset: linux-64-v3 }
+          - { goos: linux,   goarch: arm64, goamd64: "", goarm: "",  ext: "",     asset: linux-arm64-v8 }
+          - { goos: linux,   goarch: arm,   goamd64: "", goarm: "7", ext: "",     asset: linux-arm32-v7 }
+          - { goos: windows, goarch: amd64, goamd64: v3, goarm: "",  ext: ".exe", asset: windows-64-v3 }
+          - { goos: windows, goarch: arm64, goamd64: "", goarm: "",  ext: ".exe", asset: windows-arm64-v8 }
+          - { goos: darwin,  goarch: amd64, goamd64: v2, goarm: "",  ext: "",     asset: macos-64-v2 }
+          - { goos: darwin,  goarch: arm64, goamd64: "", goarm: "",  ext: "",     asset: macos-arm64-v8 }
+          - { goos: freebsd, goarch: amd64, goamd64: v3, goarm: "",  ext: "",     asset: freebsd-64-v3 }
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      GOAMD64: ${{ matrix.goamd64 }}
+      GOARM: ${{ matrix.goarm }}
+      CGO_ENABLED: "0"
+
+    steps:
+      - name: Clone upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ inputs.upstream_ref }}" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+          git -C upstream rev-parse HEAD > commit.txt
+          echo "COMMIT=$(cat commit.txt)" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: upstream/go.mod
+          cache: true
+          cache-dependency-path: upstream/go.sum
+
+      - name: Build
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/pkg"
+          LDFLAGS="-X github.com/xtls/xray-core/core.build=${COMMIT} -s -w -buildid="
+          go build -o "$GITHUB_WORKSPACE/pkg/xray${{ matrix.ext }}" \
+            -trimpath -buildvcs=false -gcflags="all=-l=4" \
+            -ldflags="$LDFLAGS" -v ./main
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: common-assets
+          path: pkg
+
+      - name: Assemble package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd pkg
+          if [ "$GOOS" = "windows" ] && [ -f "wintun-${GOARCH}.dll" ]; then
+            cp "wintun-${GOARCH}.dll" wintun.dll
+          fi
+          rm -f wintun-*.dll
+          curl -fsSL --retry 3 \
+            "https://raw.githubusercontent.com/${UPSTREAM_REPO}/${{ inputs.upstream_ref }}/LICENSE" -o LICENSE
+          {
+            echo "Unofficial Xray build (not affiliated with XTLS)"
+            echo "upstream : https://github.com/${UPSTREAM_REPO} @ ${COMMIT}"
+            echo "target   : ${GOOS}/${GOARCH}  GOAMD64=${GOAMD64:-v1(default)}  GOARM=${GOARM:-default}"
+            echo "built    : $(date -u +'%Y-%m-%d %H:%M UTC')"
+            echo "license  : Mozilla Public License 2.0 (see LICENSE)"
+            echo "official : https://github.com/${UPSTREAM_REPO}/releases"
+          } > README.txt
+          ls -l
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="Xray-${{ matrix.asset }}.zip"
+          (cd pkg && zip -9 -r "../${NAME}" .)
+          sha256sum "${NAME}" > "${NAME}.sha256"
+          cat "${NAME}.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Xray-${{ matrix.asset }}
+          path: |
+            Xray-${{ matrix.asset }}.zip
+            Xray-${{ matrix.asset }}.zip.sha256
+            commit.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          TITLE: ${{ inputs.version_label }}
+          REF: ${{ inputs.upstream_ref }}
+          PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          SHA="$(head -1 artifacts/commit.txt)"
+          {
+            echo "<!-- upstream-commit: ${SHA} -->"
+            echo
+            echo "## Xray 非官方构建 · GOAMD64=v3"
+            echo
+            echo "> 本仓库只是用 \`GOAMD64=v3\` 重新编译 [XTLS/Xray-core](https://github.com/${UPSTREAM_REPO})，"
+            echo "> 与 XTLS 官方无关。问题请提到本仓库，不要打扰上游。"
+            echo
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 上游 ref | \`${REF}\` |"
+            echo "| 上游 commit | \`${SHA}\` |"
+            echo "| 构建时间 | $(date -u +'%Y-%m-%d %H:%M UTC') |"
+            echo "| 编译参数 | \`CGO_ENABLED=0\` \`-trimpath\` \`-gcflags=all=-l=4\` \`-ldflags='-s -w -buildid='\` |"
+            echo "| 架构级别 | amd64 = **v3**（AVX2/BMI1/BMI2/FMA）；arm64 = v8.0；darwin/amd64 = v2 |"
+            echo
+            echo "### 兼容性警告"
+            echo
+            echo "amd64 包要求 Intel Haswell（2013）/ AMD Excavator（2015）及更新的 CPU，"
+            echo "并且操作系统或虚拟机已启用 AVX2。更老的 CPU、未暴露 AVX2 的虚拟机、部分模拟器上"
+            echo "会以 \`Illegal instruction\` 崩溃。需要最大兼容性请使用"
+            echo "[官方发布](https://github.com/${UPSTREAM_REPO}/releases)。"
+            echo
+            echo "### 校验"
+            echo
+            echo '```bash'
+            echo "sha256sum -c Xray-linux-64-v3.zip.sha256"
+            echo '```'
+          } > notes.md
+
+          ARGS=(--repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file notes.md)
+          if [ "$PRE" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" "${ARGS[@]}"
+            gh release upload "$TAG" artifacts/*.zip artifacts/*.zip.sha256 \
+              --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" artifacts/*.zip artifacts/*.zip.sha256 "${ARGS[@]}"
+          fi
