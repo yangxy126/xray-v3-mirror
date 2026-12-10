@@ -36,13 +36,18 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            [[ "$GITHUB_REF_NAME" =~ ^edgepilot-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ "$GITHUB_REF_NAME" =~ ^edgepilot-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-r[1-9][0-9]*)?$ ]]
             git merge-base --is-ancestor HEAD origin/main
-            version="${GITHUB_REF_NAME#edgepilot-}"
+            release="${GITHUB_REF_NAME#edgepilot-}"
           else
-            version="$(basename "$(find patches -mindepth 1 -maxdepth 1 -type d -name 'v*' | sort -V | tail -1)")"
+            release="$(basename "$(find patches -mindepth 1 -maxdepth 1 -type d -name 'v*' | sort -V | tail -1)")"
           fi
-          patch_dir="$GITHUB_WORKSPACE/patches/$version"
+          version="${release%%-r*}"
+          revision=0
+          if [[ "$release" == *-r* ]]; then
+            revision="${release##*-r}"
+          fi
+          patch_dir="$GITHUB_WORKSPACE/patches/$release"
           source "$patch_dir/sources.env"
           curl --fail --silent --show-error --location --retry 3 \
             "https://codeload.github.com/XTLS/Xray-core/zip/$XRAY_COMMIT" -o upstream.zip
@@ -52,14 +57,17 @@ jobs:
           git -C upstream init -q
           git -C upstream apply --whitespace=error "$patch_dir/$version.patch"
           git -C upstream apply --whitespace=error "$patch_dir/$version-burst-fallback.patch"
-          printf 'XRAY_VERSION=%s\nXRAY_COMMIT=%s\nRULES_COMMIT=%s\n' \
-            "$version" "$XRAY_COMMIT" "$RULES_COMMIT" >> "$GITHUB_ENV"
+          if [[ "$revision" != 0 ]]; then
+            git -C upstream apply --whitespace=error "$patch_dir/$version-burst-rounds.patch"
+          fi
+          printf 'XRAY_VERSION=%s\nXRAY_RELEASE=%s\nXRAY_REVISION=%s\nXRAY_COMMIT=%s\nRULES_COMMIT=%s\n' \
+            "$version" "$release" "$revision" "$XRAY_COMMIT" "$RULES_COMMIT" >> "$GITHUB_ENV"
 
       - name: Fetch and verify rule data for tests and release
         shell: bash
         run: |
           set -euo pipefail
-          source "patches/$XRAY_VERSION/sources.env"
+          source "patches/$XRAY_RELEASE/sources.env"
           mkdir -p upstream/resources
           base="https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$RULES_COMMIT"
           curl -fsSL --retry 3 "$base/geoip/geoip-lite.dat" -o upstream/resources/geoip.dat
@@ -81,15 +89,19 @@ jobs:
             ./app/stats/command ./app/observatory/burst ./infra/conf
           mkdir -p "$GITHUB_WORKSPACE/package"
           binary="$GITHUB_WORKSPACE/package/xray"
+          build="$XRAY_COMMIT-edgepilot"
+          if [[ "$XRAY_REVISION" != 0 ]]; then
+            build="$build-r$XRAY_REVISION"
+          fi
           GOOS=linux GOARCH=amd64 go build -pgo=off -trimpath -buildvcs=false \
-            -ldflags="-X github.com/xtls/xray-core/core.build=$XRAY_COMMIT-edgepilot" \
+            -ldflags="-X github.com/xtls/xray-core/core.build=$build" \
             -o "$binary" ./main
           go version -m "$binary" > build-info.txt
           grep -Eq 'GOAMD64=v3$' build-info.txt
           version_output="$("$binary" version)"
           printf '%s\n' "$version_output"
           [[ "$version_output" == "Xray ${XRAY_VERSION#v} "* ]]
-          [[ "$version_output" == *"$XRAY_COMMIT-edgepilot"* ]]
+          [[ "$version_output" == *"$build ("* ]]
           grep -aFq 'edgepilot:business-sessions:v1' "$binary"
           grep -aFq 'fallbackDestinations' "$binary"
 
@@ -104,9 +116,9 @@ jobs:
           (
             cd dist
             sha256sum "$asset" > "$asset.sha256"
-            jq -n --arg version "${XRAY_VERSION#v}" --arg upstream_commit "$XRAY_COMMIT" \
+            jq -n --arg version "${XRAY_VERSION#v}" --argjson revision "$XRAY_REVISION" --arg upstream_commit "$XRAY_COMMIT" \
               --arg rules_commit "$RULES_COMMIT" --arg asset "$asset" \
-              '{xray_version: $version, upstream_commit: $upstream_commit, rules_commit: $rules_commit,
+              '{xray_version: $version, revision: $revision, upstream_commit: $upstream_commit, rules_commit: $rules_commit,
                 asset: $asset, os: "linux", arch: "amd64", goamd64: "v3",
                 patches: ["business-session-drain", "burst-fallback"]}' > xray-release.json
           )
@@ -141,7 +153,9 @@ jobs:
           asset=Xray-edgepilot-linux-64-v3.zip
           tag="$GITHUB_REF_NAME"
           sha256sum --check --strict "$asset.sha256"
-          jq -e --arg version "${tag#edgepilot-v}" '.xray_version == $version' xray-release.json >/dev/null
+          jq -e --arg tag "$tag" \
+            '("edgepilot-v" + .xray_version + (if .revision == 0 then "" else "-r" + (.revision|tostring) end)) == $tag' \
+            xray-release.json >/dev/null
           gh release create "$tag" "$asset" "$asset.sha256" xray-release.json \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
             --title "EdgePilot Xray ${tag#edgepilot-v} (Linux amd64 v3)" \
