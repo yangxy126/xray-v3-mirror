@@ -1,0 +1,148 @@
+name: Build EdgePilot Xray
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/edgepilot.yml'
+      - 'patches/**'
+  push:
+    tags:
+      - 'edgepilot-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgepilot-xray-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GOAMD64: v3
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out pinned sources and apply both patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^edgepilot-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            git merge-base --is-ancestor HEAD origin/main
+            version="${GITHUB_REF_NAME#edgepilot-}"
+          else
+            version="$(basename "$(find patches -mindepth 1 -maxdepth 1 -type d -name 'v*' | sort -V | tail -1)")"
+          fi
+          patch_dir="$GITHUB_WORKSPACE/patches/$version"
+          source "$patch_dir/sources.env"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://codeload.github.com/XTLS/Xray-core/zip/$XRAY_COMMIT" -o upstream.zip
+          printf '%s  upstream.zip\n' "$XRAY_SHA256" | sha256sum --check --strict
+          unzip -q upstream.zip
+          mv "Xray-core-$XRAY_COMMIT" upstream
+          git -C upstream init -q
+          git -C upstream apply --whitespace=error "$patch_dir/$version.patch"
+          git -C upstream apply --whitespace=error "$patch_dir/$version-burst-fallback.patch"
+          printf 'XRAY_VERSION=%s\nXRAY_COMMIT=%s\nRULES_COMMIT=%s\n' \
+            "$version" "$XRAY_COMMIT" "$RULES_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Fetch and verify rule data for tests and release
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "patches/$XRAY_VERSION/sources.env"
+          mkdir -p upstream/resources
+          base="https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$RULES_COMMIT"
+          curl -fsSL --retry 3 "$base/geoip/geoip-lite.dat" -o upstream/resources/geoip.dat
+          curl -fsSL --retry 3 "$base/geosite/geosite.dat" -o upstream/resources/geosite.dat
+          printf '%s  upstream/resources/geoip.dat\n%s  upstream/resources/geosite.dat\n' \
+            "$GEOIP_SHA256" "$GEOSITE_SHA256" | sha256sum --check --strict
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+
+      - name: Test patches and build Linux amd64 v3
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -pgo=off ./app/dispatcher ./app/proxyman/outbound ./app/router \
+            ./app/stats/command ./app/observatory/burst ./infra/conf
+          mkdir -p "$GITHUB_WORKSPACE/package"
+          binary="$GITHUB_WORKSPACE/package/xray"
+          GOOS=linux GOARCH=amd64 go build -pgo=off -trimpath -buildvcs=false \
+            -ldflags="-X github.com/xtls/xray-core/core.build=$XRAY_COMMIT-edgepilot" \
+            -o "$binary" ./main
+          go version -m "$binary" > build-info.txt
+          grep -Eq 'GOAMD64=v3$' build-info.txt
+          version_output="$("$binary" version)"
+          printf '%s\n' "$version_output"
+          [[ "$version_output" == "Xray ${XRAY_VERSION#v} "* ]]
+          [[ "$version_output" == *"$XRAY_COMMIT-edgepilot"* ]]
+          grep -aFq 'edgepilot:business-sessions:v1' "$binary"
+          grep -aFq 'fallbackDestinations' "$binary"
+
+      - name: Package release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp upstream/LICENSE upstream/resources/geoip.dat upstream/resources/geosite.dat package/
+          mkdir dist
+          asset=Xray-edgepilot-linux-64-v3.zip
+          (cd package && zip -q -9 "../dist/$asset" xray geoip.dat geosite.dat LICENSE)
+          (
+            cd dist
+            sha256sum "$asset" > "$asset.sha256"
+            jq -n --arg version "${XRAY_VERSION#v}" --arg upstream_commit "$XRAY_COMMIT" \
+              --arg rules_commit "$RULES_COMMIT" --arg asset "$asset" \
+              '{xray_version: $version, upstream_commit: $upstream_commit, rules_commit: $rules_commit,
+                asset: $asset, os: "linux", arch: "amd64", goamd64: "v3",
+                patches: ["business-session-drain", "burst-fallback"]}' > xray-release.json
+          )
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: edgepilot-xray
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: edgepilot-xray
+          path: dist
+
+      - name: Publish versioned release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset=Xray-edgepilot-linux-64-v3.zip
+          tag="$GITHUB_REF_NAME"
+          sha256sum --check --strict "$asset.sha256"
+          jq -e --arg version "${tag#edgepilot-v}" '.xray_version == $version' xray-release.json >/dev/null
+          gh release create "$tag" "$asset" "$asset.sha256" xray-release.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "EdgePilot Xray ${tag#edgepilot-v} (Linux amd64 v3)" \
+            --notes "Xray-core ${tag#edgepilot-v} with EdgePilot business-session drain and Burst fallback patches. See xray-release.json for source commits."
