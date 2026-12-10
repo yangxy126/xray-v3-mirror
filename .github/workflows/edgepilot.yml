@@ -55,6 +55,18 @@ jobs:
           printf 'XRAY_VERSION=%s\nXRAY_COMMIT=%s\nRULES_COMMIT=%s\n' \
             "$version" "$XRAY_COMMIT" "$RULES_COMMIT" >> "$GITHUB_ENV"
 
+      - name: Fetch and verify rule data for tests and release
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "patches/$XRAY_VERSION/sources.env"
+          mkdir -p upstream/resources
+          base="https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$RULES_COMMIT"
+          curl -fsSL --retry 3 "$base/geoip/geoip-lite.dat" -o upstream/resources/geoip.dat
+          curl -fsSL --retry 3 "$base/geosite/geosite.dat" -o upstream/resources/geosite.dat
+          printf '%s  upstream/resources/geoip.dat\n%s  upstream/resources/geosite.dat\n' \
+            "$GEOIP_SHA256" "$GEOSITE_SHA256" | sha256sum --check --strict
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: upstream/go.mod
@@ -81,17 +93,11 @@ jobs:
           grep -aFq 'edgepilot:business-sessions:v1' "$binary"
           grep -aFq 'fallbackDestinations' "$binary"
 
-      - name: Verify geo data and package release
+      - name: Package release
         shell: bash
         run: |
           set -euo pipefail
-          source "patches/$XRAY_VERSION/sources.env"
-          base="https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$RULES_COMMIT"
-          curl -fsSL --retry 3 "$base/geoip/geoip-lite.dat" -o package/geoip.dat
-          curl -fsSL --retry 3 "$base/geosite/geosite.dat" -o package/geosite.dat
-          printf '%s  package/geoip.dat\n%s  package/geosite.dat\n' \
-            "$GEOIP_SHA256" "$GEOSITE_SHA256" | sha256sum --check --strict
-          cp upstream/LICENSE package/LICENSE
+          cp upstream/LICENSE upstream/resources/geoip.dat upstream/resources/geosite.dat package/
           mkdir dist
           asset=Xray-edgepilot-linux-64-v3.zip
           (cd package && zip -q -9 "../dist/$asset" xray geoip.dat geosite.dat LICENSE)
