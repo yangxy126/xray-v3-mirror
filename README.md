@@ -68,6 +68,14 @@ cron(每 12h) ──► 查上游 releases/latest
 
 ## 直接下载（仓库是 public，无需 token）
 
+### EdgePilot 配套版
+
+`edgepilot-v*` 标签发布 Linux amd64 v3 补丁版，供 EdgePilot 使用。它支持业务会话排空和 Burst 备用探测。Release 包含 `Xray-edgepilot-linux-64-v3.zip`、对应的 SHA-256 清单和 `xray-release.json`。普通镜像继续使用原来的标签和下载地址。
+
+每个版本的补丁与上游源码、规则数据的固定提交及 SHA-256 记录在 `patches/v<版本>/`。适配新版本时，提交更新后的两份补丁与 `sources.env`，通过合并请求的构建和测试后，在 `main` 上推对应的 `edgepilot-v<版本>` 标签。标签工作流重新测试、构建并发布。
+
+### 普通版
+
 ```bash
 # 最新正式版
 curl -LO https://github.com/yangxy126/xray-v3-mirror/releases/latest/download/Xray-linux-64-v3.zip

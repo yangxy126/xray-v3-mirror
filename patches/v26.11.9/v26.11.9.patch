@@ -1,0 +1,298 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index cae9735..b8ba28f 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -435,12 +435,27 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	ob := outbounds[len(outbounds)-1]
+ 
+-	var handler outbound.Handler
+-
+ 	routingLink := routing_session.AsRoutingContext(ctx)
+ 	inTag := routingLink.GetInboundTag()
++	forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx)
++	var epochSource interface{ EdgePilotRouteEpoch() any }
++	if inTag == "nf.passwall" && forcedOutboundTag == "" {
++		epochSource, _ = d.router.(interface{ EdgePilotRouteEpoch() any })
++	}
++
++pick:
++	var epoch any
++	if epochSource != nil {
++		if ctx.Err() != nil {
++			common.Close(link.Writer)
++			common.Interrupt(link.Reader)
++			return
++		}
++		epoch = epochSource.EdgePilotRouteEpoch()
++	}
++	var handler outbound.Handler
+ 	isPickRoute := 0
+-	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
++	if forcedOutboundTag != "" {
+ 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
+ 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
+ 			isPickRoute = 1
+@@ -464,6 +479,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 				}
+ 				handler = h
+ 			} else {
++				if epochSource != nil && epoch != epochSource.EdgePilotRouteEpoch() {
++					goto pick
++				}
+ 				errors.LogWarning(ctx, "non existing outTag: ", outTag)
+ 				common.Close(link.Writer)
+ 				common.Interrupt(link.Reader)
+@@ -488,6 +506,28 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 		return
+ 	}
+ 
++	if epochSource != nil {
++		var active interface{ EdgePilotAddSession(int64) }
++		if strings.HasPrefix(handler.Tag(), "nf.node.") {
++			active, _ = handler.(interface{ EdgePilotAddSession(int64) })
++		}
++		if active != nil {
++			active.EdgePilotAddSession(1)
++		}
++		// Publish the reservation BEFORE validating the rules snapshot. If a
++		// freeze raced with selection, either its later count includes this
++		// reservation or this flow retries without touching the old handler.
++		if epoch != epochSource.EdgePilotRouteEpoch() {
++			if active != nil {
++				active.EdgePilotAddSession(-1)
++			}
++			goto pick
++		}
++		if active != nil {
++			defer active.EdgePilotAddSession(-1)
++		}
++	}
++
+ 	ob.Tag = handler.Tag()
+ 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
+ 		if tag := handler.Tag(); tag != "" {
+diff --git a/app/dispatcher/edgepilot_drain_test.go b/app/dispatcher/edgepilot_drain_test.go
+new file mode 100644
+index 0000000..07ddaad
+--- /dev/null
++++ b/app/dispatcher/edgepilot_drain_test.go
+@@ -0,0 +1,100 @@
++package dispatcher
++
++import (
++	"context"
++	"testing"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport"
++)
++
++type drainRoute struct {
++	routing.Route
++	tag string
++}
++
++func (r drainRoute) GetOutboundTag() string { return r.tag }
++func (drainRoute) GetRuleTag() string       { return "" }
++
++type drainRouter struct {
++	routing.Router
++	epoch               int
++	picks               int
++	old, backup         string
++	publishWhilePicking bool
++}
++
++func (r *drainRouter) EdgePilotRouteEpoch() any { return r.epoch }
++func (r *drainRouter) PickRoute(routing.Context) (routing.Route, error) {
++	r.picks++
++	if r.epoch != 0 {
++		return drainRoute{tag: r.backup}, nil
++	}
++	if r.publishWhilePicking {
++		r.epoch++
++	}
++	return drainRoute{tag: r.old}, nil
++}
++
++type drainOutbounds struct {
++	outbound.Manager
++	entries map[string]*drainHandler
++}
++
++func (m drainOutbounds) GetHandler(tag string) outbound.Handler { return m.entries[tag] }
++
++type drainHandler struct {
++	outbound.Handler
++	tag    string
++	active int64
++	added  func()
++	work   func()
++}
++
++func (h *drainHandler) Tag() string { return h.tag }
++func (h *drainHandler) EdgePilotAddSession(delta int64) {
++	h.active += delta
++	if delta == 1 && h.added != nil {
++		h.added()
++	}
++}
++func (h *drainHandler) Dispatch(context.Context, *transport.Link) { h.work() }
++
++func TestEdgePilotDrainRevalidatesSelectionBeforeDispatch(t *testing.T) {
++	for _, publishWhilePicking := range []bool{true, false} {
++		name := "after-reservation"
++		if publishWhilePicking {
++			name = "before-reservation"
++		}
++		t.Run(name, func(t *testing.T) {
++			r := &drainRouter{old: "nf.node.old", backup: "nf.node.backup", publishWhilePicking: publishWhilePicking}
++			old := &drainHandler{tag: r.old, work: func() { t.Fatal("stale flow reached the frozen handler") }}
++			if !publishWhilePicking {
++				old.added = func() {
++					if old.active != 1 {
++						t.Fatal("admission was not published before the route fence")
++					}
++					r.epoch++
++				}
++			}
++			ran := false
++			backup := &drainHandler{tag: r.backup}
++			backup.work = func() {
++				ran = true
++				if old.active != 0 || backup.active != 1 {
++					t.Fatal("reservation did not transfer to the new handler")
++				}
++			}
++			d := DefaultDispatcher{router: r, ohm: drainOutbounds{entries: map[string]*drainHandler{old.tag: old, backup.tag: backup}}}
++			ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "nf.passwall"})
++			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
++			d.routedDispatch(ctx, &transport.Link{}, net.Destination{})
++			if !ran || r.picks != 2 || backup.active != 0 {
++				t.Fatalf("picks=%d, dispatched=%t, remaining=%d", r.picks, ran, backup.active)
++			}
++		})
++	}
++}
+diff --git a/app/proxyman/outbound/handler.go b/app/proxyman/outbound/handler.go
+index 4c3b16a..08ee86a 100644
+--- a/app/proxyman/outbound/handler.go
++++ b/app/proxyman/outbound/handler.go
+@@ -6,6 +6,7 @@ import (
+ 	goerrors "errors"
+ 	"io"
+ 	"math/big"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common/dice"
+ 
+@@ -65,6 +66,7 @@ type Handler struct {
+ 	udp443          string
+ 	uplinkCounter   stats.Counter
+ 	downlinkCounter stats.Counter
++	edgePilotActive atomic.Int64
+ }
+ 
+ // NewHandler creates a new Handler based on the given configuration.
+@@ -174,6 +176,16 @@ func (h *Handler) Tag() string {
+ 	return h.tag
+ }
+ 
++// EdgePilotSessions reports logical dispatches, not transport sockets. XHTTP
++// multiplexing is below synchronous VLESS Process and is supported. Optional
++// Xray outbound Mux/XUDP returns before the logical stream ends; it must not
++// advertise a zero on this interface.
++func (h *Handler) EdgePilotSessions() (int64, bool) {
++	return h.edgePilotActive.Load(), h.mux == nil
++}
++
++func (h *Handler) EdgePilotAddSession(delta int64) { h.edgePilotActive.Add(delta) }
++
+ // Dispatch implements proxy.Outbound.Dispatch.
+ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
+ 	outbounds := session.OutboundsFromContext(ctx)
+diff --git a/app/router/router.go b/app/router/router.go
+index cd695d8..aac0f8e 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -59,6 +59,10 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
+ 	return r.ReloadRules(config, false)
+ }
+ 
++// EdgePilotRouteEpoch identifies the immutable rules snapshot. Keeping the
++// pointer live prevents ABA, even if a configuration is removed and restored.
++func (r *Router) EdgePilotRouteEpoch() any { return r.rules.Load() }
++
+ // PickRoute implements routing.Router.
+ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
+ 	if r.script != nil {
+diff --git a/app/stats/command/command.go b/app/stats/command/command.go
+index aa7d660..46cdae4 100644
+--- a/app/stats/command/command.go
++++ b/app/stats/command/command.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/outbound"
+ 	feature_stats "github.com/xtls/xray-core/features/stats"
+ 	grpc "google.golang.org/grpc"
+ 	codes "google.golang.org/grpc/codes"
+@@ -17,6 +18,7 @@ import (
+ // statsServer is an implementation of StatsService.
+ type statsServer struct {
+ 	stats     feature_stats.Manager
++	outbounds outbound.Manager
+ 	startTime time.Time
+ }
+ 
+@@ -163,6 +165,24 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
+ 
+ func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest) (*QueryStatsResponse, error) {
+ 	response := &QueryStatsResponse{}
++	// A read-only, batched gauge. Never put these values in the resettable
++	// stats.Manager namespace and never report a missing value as zero.
++	if request.Pattern == "edgepilot:business-sessions:v1" {
++		if s.outbounds == nil || request.Reset_ {
++			return nil, status.Error(codes.FailedPrecondition, "business session gauges are read-only")
++		}
++		for _, h := range s.outbounds.ListHandlers(ctx) {
++			if !strings.HasPrefix(h.Tag(), "nf.node.") {
++				continue
++			}
++			if tracker, ok := h.(interface{ EdgePilotSessions() (int64, bool) }); ok {
++				if count, known := tracker.EdgePilotSessions(); known {
++					response.Stat = append(response.Stat, &Stat{Name: h.Tag(), Value: count})
++				}
++			}
++		}
++		return response, nil
++	}
+ 
+ 	s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
+ 		if strings.Contains(name, request.Pattern) {
+@@ -209,10 +229,11 @@ func (s *statsServer) mustEmbedUnimplementedStatsServiceServer() {}
+ 
+ type service struct {
+ 	statsManager feature_stats.Manager
++	outbounds    outbound.Manager
+ }
+ 
+ func (s *service) Register(server *grpc.Server) {
+-	ss := NewStatsServer(s.statsManager)
++	ss := &statsServer{stats: s.statsManager, startTime: time.Now(), outbounds: s.outbounds}
+ 	RegisterStatsServiceServer(server, ss)
+ 
+ 	// For compatibility purposes
+@@ -228,6 +249,7 @@ func init() {
+ 		core.RequireFeatures(ctx, func(sm feature_stats.Manager) {
+ 			s.statsManager = sm
+ 		})
++		core.RequireFeatures(ctx, func(om outbound.Manager) { s.outbounds = om })
+ 
+ 		return s, nil
+ 	}))
