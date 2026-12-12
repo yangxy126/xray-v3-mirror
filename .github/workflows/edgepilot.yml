@@ -89,20 +89,9 @@ jobs:
           unzip -q upstream.zip
           mv "Xray-core-$XRAY_COMMIT" upstream
           git -C upstream init -q
-          base_dir="$patch_dir"
-          if [[ -n "${BASE_PATCH_RELEASE:-}" ]]; then
-            base_dir="$GITHUB_WORKSPACE/patches/$BASE_PATCH_RELEASE"
-          fi
-          git -C upstream apply --whitespace=error "$base_dir/$version.patch"
-          git -C upstream apply --whitespace=error "$base_dir/$version-burst-fallback.patch"
-          round_patch="$base_dir/$version-burst-rounds.patch"
-          if [[ "$revision" != 0 || -n "$AUTO_RELEASE" || -f "$round_patch" ]]; then
-            git -C upstream apply --whitespace=error "$round_patch"
-          fi
-          readback_patch="$patch_dir/$version-readback.patch"
-          if [[ -n "${BASE_PATCH_RELEASE:-}" || -f "$readback_patch" ]]; then
-            git -C upstream apply --whitespace=error "$readback_patch"
-          fi
+          for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch; do
+            git -C upstream apply --whitespace=error "$patch_dir/$version$suffix"
+          done
           printf 'release=%s\n' "$release" >> "$GITHUB_OUTPUT"
           printf 'XRAY_VERSION=%s\nXRAY_RELEASE=%s\nXRAY_REVISION=%s\nXRAY_COMMIT=%s\nRULES_COMMIT=%s\n' \
             "$version" "$release" "$revision" "$XRAY_COMMIT" "$RULES_COMMIT" >> "$GITHUB_ENV"
@@ -152,10 +141,10 @@ jobs:
           [[ "$version_output" == *"$build ("* ]]
           grep -aFq 'edgepilot:business-sessions:v1' "$binary"
           grep -aFq 'fallbackDestinations' "$binary"
-          if [[ -f "$XRAY_PATCH_DIR/$XRAY_VERSION-readback.patch" ]]; then
-            grep -aFq 'edgepilot_readback' "$binary"
-            grep -aFq 'completed_unix_nano' "$binary"
-          fi
+          grep -Fxq 'EdgePilot readback v1' <<< "$version_output"
+          grep -aFq 'GetEdgePilotRules' "$binary"
+          grep -aFq 'GetEdgePilotBurstStatus' "$binary"
+          grep -aFq 'completed_unix_nano' "$binary"
 
       - name: Package release
         if: steps.prepare.outputs.release != ''
@@ -175,7 +164,7 @@ jobs:
               --arg rules_commit "$RULES_COMMIT" --arg asset "$asset" \
               '{xray_version: $version, revision: $revision, upstream_commit: $upstream_commit, rules_commit: $rules_commit,
                 asset: $asset, os: "linux", arch: "amd64", goamd64: "v3",
-                patches: ["business-session-drain", "burst-fallback"]}' > xray-release.json
+                patches: ["business-session-drain", "burst-fallback"], readback: 1}' > xray-release.json
           )
           if [[ -n "$AUTO_RELEASE" ]]; then
             cp -R "$XRAY_PATCH_DIR" dist/patchset
@@ -231,4 +220,4 @@ jobs:
           gh release create "$tag" "dist/$asset" "dist/$asset.sha256" dist/xray-release.json \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
             --title "EdgePilot Xray $XRAY_RELEASE (Linux amd64 v3)" \
-            --notes "Xray-core ${XRAY_RELEASE#v} with EdgePilot business-session drain and Burst patches. See xray-release.json for source commits."
+            --notes "Xray-core ${XRAY_RELEASE#v} with EdgePilot business-session drain, Burst probes, and native readback v1. See xray-release.json for source commits."

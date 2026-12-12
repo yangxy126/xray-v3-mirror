@@ -14,12 +14,12 @@ if [[ ! -d "patches/$release" || "${VERIFY_ONLY:-false}" == true ]]; then
     candidate="${candidate##*/}"
     base="${candidate%%-r*}"
     if [[ "$(printf '%s\n' "$release" "$base" | sort -V | tail -1)" == "$release" &&
-          ( -f "$dir$base-burst-rounds.patch" || -f "$dir$base-readback.patch" ) ]]; then
+          -f "$dir$base-readback.patch" ]]; then
       candidates+=("$candidate")
     fi
   done
   if (( ${#candidates[@]} == 0 )); then
-    echo "::error::No EdgePilot patch set with all three patches is available for $release."
+    echo "::error::No EdgePilot patch set with native readback is available for $release."
     exit 1
   fi
   source_release=$(printf '%s\n' "${candidates[@]}" | sort -V | tail -1)
@@ -38,14 +38,9 @@ elif [[ "$source_release" == "$release" ]]; then
 fi
 
 mkdir -p "$output"
-base_dir="patches/${BASE_PATCH_RELEASE:-$source_release}"
-for suffix in .patch -burst-fallback.patch -burst-rounds.patch; do
-  cp "$base_dir/$source_base$suffix" "$output/$release$suffix"
+for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch; do
+  cp "$source_dir/$source_base$suffix" "$output/$release$suffix"
 done
-readback_patch="$source_dir/$source_base-readback.patch"
-if [[ -n "${BASE_PATCH_RELEASE:-}" || -f "$readback_patch" ]]; then
-  cp "$readback_patch" "$output/$release-readback.patch"
-fi
 cat > "$output/sources.env" <<EOF
 XRAY_COMMIT=$commit
 XRAY_SHA256=$downloaded_hash

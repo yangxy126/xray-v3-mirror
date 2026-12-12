@@ -114,7 +114,7 @@ index 0000000..b4d9341
 +	}
 +}
 diff --git a/app/observatory/burst/fallback.go b/app/observatory/burst/fallback.go
-index fa3fe87..df334d5 100644
+index 6493029..df334d5 100644
 --- a/app/observatory/burst/fallback.go
 +++ b/app/observatory/burst/fallback.go
 @@ -10,35 +10,42 @@ type targetMeasure func(context.Context, string, bool) (time.Duration, error)
@@ -173,7 +173,7 @@ index fa3fe87..df334d5 100644
 +	return rttFailed, 0, primaryErr
  }
 diff --git a/app/observatory/burst/fallback_test.go b/app/observatory/burst/fallback_test.go
-index 1f14ee7..b6b9997 100644
+index 83ced34..b6b9997 100644
 --- a/app/observatory/burst/fallback_test.go
 +++ b/app/observatory/burst/fallback_test.go
 @@ -31,7 +31,7 @@ func TestMeasureWithFallbacks(t *testing.T) {
@@ -229,7 +229,7 @@ index 1f14ee7..b6b9997 100644
  	}
  	for i := 0; i < 2; i++ {
 diff --git a/app/observatory/burst/healthping.go b/app/observatory/burst/healthping.go
-index bd6e569..ee5e68d 100644
+index b97f3f0..ee5e68d 100644
 --- a/app/observatory/burst/healthping.go
 +++ b/app/observatory/burst/healthping.go
 @@ -28,6 +28,7 @@ type HealthPing struct {
@@ -409,112 +409,314 @@ index 6ba5720..88faf46 100644
  	for i := h.cap - 1; i < 2*h.cap; i++ {
  		// from oldest to latest
 diff --git a/app/observatory/command/command.go b/app/observatory/command/command.go
-index f9bb58e..e5a452b 100644
+index f9bb58e..9983fa0 100644
 --- a/app/observatory/command/command.go
 +++ b/app/observatory/command/command.go
-@@ -18,6 +18,13 @@ type service struct {
- }
+@@ -4,10 +4,13 @@ import (
+ 	"context"
  
- func (s *service) GetOutboundStatus(ctx context.Context, request *GetOutboundStatusRequest) (*GetOutboundStatusResponse, error) {
-+	if request.GetEdgepilotReadback() {
-+		if reader, ok := s.observatory.(interface {
-+			EdgePilotBurstObservation() *observatory.ObservationResult
-+		}); ok {
-+			return &GetOutboundStatusResponse{Status: reader.EdgePilotBurstObservation(), EdgepilotReadback: true}, nil
-+		}
-+	}
- 	resp, err := s.observatory.GetObservation(ctx)
- 	if err != nil {
- 		return nil, err
-diff --git a/app/observatory/command/command.pb.go b/app/observatory/command/command.pb.go
-index fd995eb..2b83ee2 100644
---- a/app/observatory/command/command.pb.go
-+++ b/app/observatory/command/command.pb.go
-@@ -23,9 +23,10 @@ const (
+ 	"github.com/xtls/xray-core/app/observatory"
++	"github.com/xtls/xray-core/app/observatory/burst"
+ 	"github.com/xtls/xray-core/common"
+ 	core "github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/extension"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
  )
  
- type GetOutboundStatusRequest struct {
--	state         protoimpl.MessageState `protogen:"open.v1"`
--	unknownFields protoimpl.UnknownFields
--	sizeCache     protoimpl.SizeCache
-+	state             protoimpl.MessageState `protogen:"open.v1"`
-+	EdgepilotReadback bool                   `protobuf:"varint,1,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
-+	unknownFields     protoimpl.UnknownFields
-+	sizeCache         protoimpl.SizeCache
+ type service struct {
+@@ -28,6 +31,14 @@ func (s *service) GetOutboundStatus(ctx context.Context, request *GetOutboundSta
+ 	}, nil
  }
  
- func (x *GetOutboundStatusRequest) Reset() {
-@@ -58,11 +59,19 @@ func (*GetOutboundStatusRequest) Descriptor() ([]byte, []int) {
++func (s *service) GetEdgePilotBurstStatus(context.Context, *GetEdgePilotBurstStatusRequest) (*GetOutboundStatusResponse, error) {
++	observer, ok := s.observatory.(*burst.Observer)
++	if !ok {
++		return nil, status.Error(codes.FailedPrecondition, "EdgePilot requires the Burst observatory")
++	}
++	return &GetOutboundStatusResponse{Status: observer.EdgePilotBurstObservation()}, nil
++}
++
+ func (s *service) Register(server *grpc.Server) {
+ 	RegisterObservatoryServiceServer(server, s)
+ }
+diff --git a/app/observatory/command/command.pb.go b/app/observatory/command/command.pb.go
+index fd995eb..124e0c0 100644
+--- a/app/observatory/command/command.pb.go
++++ b/app/observatory/command/command.pb.go
+@@ -58,6 +58,42 @@ func (*GetOutboundStatusRequest) Descriptor() ([]byte, []int) {
  	return file_app_observatory_command_command_proto_rawDescGZIP(), []int{0}
  }
  
-+func (x *GetOutboundStatusRequest) GetEdgepilotReadback() bool {
++type GetEdgePilotBurstStatusRequest struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *GetEdgePilotBurstStatusRequest) Reset() {
++	*x = GetEdgePilotBurstStatusRequest{}
++	mi := &file_app_observatory_command_command_proto_msgTypes[1]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *GetEdgePilotBurstStatusRequest) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*GetEdgePilotBurstStatusRequest) ProtoMessage() {}
++
++func (x *GetEdgePilotBurstStatusRequest) ProtoReflect() protoreflect.Message {
++	mi := &file_app_observatory_command_command_proto_msgTypes[1]
 +	if x != nil {
-+		return x.EdgepilotReadback
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
 +	}
-+	return false
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use GetEdgePilotBurstStatusRequest.ProtoReflect.Descriptor instead.
++func (*GetEdgePilotBurstStatusRequest) Descriptor() ([]byte, []int) {
++	return file_app_observatory_command_command_proto_rawDescGZIP(), []int{1}
 +}
 +
  type GetOutboundStatusResponse struct {
--	state         protoimpl.MessageState         `protogen:"open.v1"`
--	Status        *observatory.ObservationResult `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
--	unknownFields protoimpl.UnknownFields
--	sizeCache     protoimpl.SizeCache
-+	state             protoimpl.MessageState         `protogen:"open.v1"`
-+	Status            *observatory.ObservationResult `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
-+	EdgepilotReadback bool                           `protobuf:"varint,2,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
-+	unknownFields     protoimpl.UnknownFields
-+	sizeCache         protoimpl.SizeCache
- }
+ 	state         protoimpl.MessageState         `protogen:"open.v1"`
+ 	Status        *observatory.ObservationResult `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+@@ -67,7 +103,7 @@ type GetOutboundStatusResponse struct {
  
  func (x *GetOutboundStatusResponse) Reset() {
-@@ -102,6 +111,13 @@ func (x *GetOutboundStatusResponse) GetStatus() *observatory.ObservationResult {
- 	return nil
+ 	*x = GetOutboundStatusResponse{}
+-	mi := &file_app_observatory_command_command_proto_msgTypes[1]
++	mi := &file_app_observatory_command_command_proto_msgTypes[2]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -79,7 +115,7 @@ func (x *GetOutboundStatusResponse) String() string {
+ func (*GetOutboundStatusResponse) ProtoMessage() {}
+ 
+ func (x *GetOutboundStatusResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_observatory_command_command_proto_msgTypes[1]
++	mi := &file_app_observatory_command_command_proto_msgTypes[2]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -92,7 +128,7 @@ func (x *GetOutboundStatusResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use GetOutboundStatusResponse.ProtoReflect.Descriptor instead.
+ func (*GetOutboundStatusResponse) Descriptor() ([]byte, []int) {
+-	return file_app_observatory_command_command_proto_rawDescGZIP(), []int{1}
++	return file_app_observatory_command_command_proto_rawDescGZIP(), []int{2}
  }
  
-+func (x *GetOutboundStatusResponse) GetEdgepilotReadback() bool {
-+	if x != nil {
-+		return x.EdgepilotReadback
-+	}
-+	return false
-+}
-+
- type Config struct {
- 	state         protoimpl.MessageState `protogen:"open.v1"`
- 	unknownFields protoimpl.UnknownFields
-@@ -142,10 +158,12 @@ var File_app_observatory_command_command_proto protoreflect.FileDescriptor
+ func (x *GetOutboundStatusResponse) GetStatus() *observatory.ObservationResult {
+@@ -110,7 +146,7 @@ type Config struct {
  
+ func (x *Config) Reset() {
+ 	*x = Config{}
+-	mi := &file_app_observatory_command_command_proto_msgTypes[2]
++	mi := &file_app_observatory_command_command_proto_msgTypes[3]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -122,7 +158,7 @@ func (x *Config) String() string {
+ func (*Config) ProtoMessage() {}
+ 
+ func (x *Config) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_observatory_command_command_proto_msgTypes[2]
++	mi := &file_app_observatory_command_command_proto_msgTypes[3]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -135,7 +171,7 @@ func (x *Config) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Config.ProtoReflect.Descriptor instead.
+ func (*Config) Descriptor() ([]byte, []int) {
+-	return file_app_observatory_command_command_proto_rawDescGZIP(), []int{2}
++	return file_app_observatory_command_command_proto_rawDescGZIP(), []int{3}
+ }
+ 
+ var File_app_observatory_command_command_proto protoreflect.FileDescriptor
+@@ -143,12 +179,14 @@ var File_app_observatory_command_command_proto protoreflect.FileDescriptor
  const file_app_observatory_command_command_proto_rawDesc = "" +
  	"\n" +
--	"%app/observatory/command/command.proto\x12!xray.core.app.observatory.command\x1a\x1capp/observatory/config.proto\"\x1a\n" +
+ 	"%app/observatory/command/command.proto\x12!xray.core.app.observatory.command\x1a\x1capp/observatory/config.proto\"\x1a\n" +
 -	"\x18GetOutboundStatusRequest\"a\n" +
-+	"%app/observatory/command/command.proto\x12!xray.core.app.observatory.command\x1a\x1capp/observatory/config.proto\"I\n" +
-+	"\x18GetOutboundStatusRequest\x12-\n" +
-+	"\x12edgepilot_readback\x18\x01 \x01(\bR\x11edgepilotReadback\"\x90\x01\n" +
++	"\x18GetOutboundStatusRequest\" \n" +
++	"\x1eGetEdgePilotBurstStatusRequest\"a\n" +
  	"\x19GetOutboundStatusResponse\x12D\n" +
--	"\x06status\x18\x01 \x01(\v2,.xray.core.app.observatory.ObservationResultR\x06status\"\b\n" +
-+	"\x06status\x18\x01 \x01(\v2,.xray.core.app.observatory.ObservationResultR\x06status\x12-\n" +
-+	"\x12edgepilot_readback\x18\x02 \x01(\bR\x11edgepilotReadback\"\b\n" +
- 	"\x06Config2\xa7\x01\n" +
+ 	"\x06status\x18\x01 \x01(\v2,.xray.core.app.observatory.ObservationResultR\x06status\"\b\n" +
+-	"\x06Config2\xa7\x01\n" +
++	"\x06Config2\xc6\x02\n" +
  	"\x12ObservatoryService\x12\x90\x01\n" +
- 	"\x11GetOutboundStatus\x12;.xray.core.app.observatory.command.GetOutboundStatusRequest\x1a<.xray.core.app.observatory.command.GetOutboundStatusResponse\"\x00B\x80\x01\n" +
+-	"\x11GetOutboundStatus\x12;.xray.core.app.observatory.command.GetOutboundStatusRequest\x1a<.xray.core.app.observatory.command.GetOutboundStatusResponse\"\x00B\x80\x01\n" +
++	"\x11GetOutboundStatus\x12;.xray.core.app.observatory.command.GetOutboundStatusRequest\x1a<.xray.core.app.observatory.command.GetOutboundStatusResponse\"\x00\x12\x9c\x01\n" +
++	"\x17GetEdgePilotBurstStatus\x12A.xray.core.app.observatory.command.GetEdgePilotBurstStatusRequest\x1a<.xray.core.app.observatory.command.GetOutboundStatusResponse\"\x00B\x80\x01\n" +
+ 	"%com.xray.core.app.observatory.commandP\x01Z1github.com/xtls/xray-core/app/observatory/command\xaa\x02!Xray.Core.App.Observatory.Commandb\x06proto3"
+ 
+ var (
+@@ -163,19 +201,22 @@ func file_app_observatory_command_command_proto_rawDescGZIP() []byte {
+ 	return file_app_observatory_command_command_proto_rawDescData
+ }
+ 
+-var file_app_observatory_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
++var file_app_observatory_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+ var file_app_observatory_command_command_proto_goTypes = []any{
+-	(*GetOutboundStatusRequest)(nil),      // 0: xray.core.app.observatory.command.GetOutboundStatusRequest
+-	(*GetOutboundStatusResponse)(nil),     // 1: xray.core.app.observatory.command.GetOutboundStatusResponse
+-	(*Config)(nil),                        // 2: xray.core.app.observatory.command.Config
+-	(*observatory.ObservationResult)(nil), // 3: xray.core.app.observatory.ObservationResult
++	(*GetOutboundStatusRequest)(nil),       // 0: xray.core.app.observatory.command.GetOutboundStatusRequest
++	(*GetEdgePilotBurstStatusRequest)(nil), // 1: xray.core.app.observatory.command.GetEdgePilotBurstStatusRequest
++	(*GetOutboundStatusResponse)(nil),      // 2: xray.core.app.observatory.command.GetOutboundStatusResponse
++	(*Config)(nil),                         // 3: xray.core.app.observatory.command.Config
++	(*observatory.ObservationResult)(nil),  // 4: xray.core.app.observatory.ObservationResult
+ }
+ var file_app_observatory_command_command_proto_depIdxs = []int32{
+-	3, // 0: xray.core.app.observatory.command.GetOutboundStatusResponse.status:type_name -> xray.core.app.observatory.ObservationResult
++	4, // 0: xray.core.app.observatory.command.GetOutboundStatusResponse.status:type_name -> xray.core.app.observatory.ObservationResult
+ 	0, // 1: xray.core.app.observatory.command.ObservatoryService.GetOutboundStatus:input_type -> xray.core.app.observatory.command.GetOutboundStatusRequest
+-	1, // 2: xray.core.app.observatory.command.ObservatoryService.GetOutboundStatus:output_type -> xray.core.app.observatory.command.GetOutboundStatusResponse
+-	2, // [2:3] is the sub-list for method output_type
+-	1, // [1:2] is the sub-list for method input_type
++	1, // 2: xray.core.app.observatory.command.ObservatoryService.GetEdgePilotBurstStatus:input_type -> xray.core.app.observatory.command.GetEdgePilotBurstStatusRequest
++	2, // 3: xray.core.app.observatory.command.ObservatoryService.GetOutboundStatus:output_type -> xray.core.app.observatory.command.GetOutboundStatusResponse
++	2, // 4: xray.core.app.observatory.command.ObservatoryService.GetEdgePilotBurstStatus:output_type -> xray.core.app.observatory.command.GetOutboundStatusResponse
++	3, // [3:5] is the sub-list for method output_type
++	1, // [1:3] is the sub-list for method input_type
+ 	1, // [1:1] is the sub-list for extension type_name
+ 	1, // [1:1] is the sub-list for extension extendee
+ 	0, // [0:1] is the sub-list for field type_name
+@@ -192,7 +233,7 @@ func file_app_observatory_command_command_proto_init() {
+ 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
+ 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_observatory_command_command_proto_rawDesc), len(file_app_observatory_command_command_proto_rawDesc)),
+ 			NumEnums:      0,
+-			NumMessages:   3,
++			NumMessages:   4,
+ 			NumExtensions: 0,
+ 			NumServices:   1,
+ 		},
 diff --git a/app/observatory/command/command.proto b/app/observatory/command/command.proto
-index 4948809..156318f 100644
+index 4948809..4f3bde9 100644
 --- a/app/observatory/command/command.proto
 +++ b/app/observatory/command/command.proto
-@@ -9,10 +9,12 @@ option java_multiple_files = true;
+@@ -8,8 +8,9 @@ option java_multiple_files = true;
+ 
  import "app/observatory/config.proto";
  
- message GetOutboundStatusRequest {
-+  bool edgepilot_readback = 1;
- }
+-message GetOutboundStatusRequest {
+-}
++message GetOutboundStatusRequest {}
++
++message GetEdgePilotBurstStatusRequest {}
  
  message GetOutboundStatusResponse {
    xray.core.app.observatory.ObservationResult status = 1;
-+  bool edgepilot_readback = 2;
+@@ -18,6 +19,8 @@ message GetOutboundStatusResponse {
+ service ObservatoryService {
+   rpc GetOutboundStatus(GetOutboundStatusRequest)
+       returns (GetOutboundStatusResponse) {}
++  rpc GetEdgePilotBurstStatus(GetEdgePilotBurstStatusRequest)
++      returns (GetOutboundStatusResponse) {}
  }
  
- service ObservatoryService {
+ 
+diff --git a/app/observatory/command/command_grpc.pb.go b/app/observatory/command/command_grpc.pb.go
+index 73ba9d3..9230d1f 100644
+--- a/app/observatory/command/command_grpc.pb.go
++++ b/app/observatory/command/command_grpc.pb.go
+@@ -19,7 +19,8 @@ import (
+ const _ = grpc.SupportPackageIsVersion9
+ 
+ const (
+-	ObservatoryService_GetOutboundStatus_FullMethodName = "/xray.core.app.observatory.command.ObservatoryService/GetOutboundStatus"
++	ObservatoryService_GetOutboundStatus_FullMethodName       = "/xray.core.app.observatory.command.ObservatoryService/GetOutboundStatus"
++	ObservatoryService_GetEdgePilotBurstStatus_FullMethodName = "/xray.core.app.observatory.command.ObservatoryService/GetEdgePilotBurstStatus"
+ )
+ 
+ // ObservatoryServiceClient is the client API for ObservatoryService service.
+@@ -27,6 +28,7 @@ const (
+ // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+ type ObservatoryServiceClient interface {
+ 	GetOutboundStatus(ctx context.Context, in *GetOutboundStatusRequest, opts ...grpc.CallOption) (*GetOutboundStatusResponse, error)
++	GetEdgePilotBurstStatus(ctx context.Context, in *GetEdgePilotBurstStatusRequest, opts ...grpc.CallOption) (*GetOutboundStatusResponse, error)
+ }
+ 
+ type observatoryServiceClient struct {
+@@ -47,11 +49,22 @@ func (c *observatoryServiceClient) GetOutboundStatus(ctx context.Context, in *Ge
+ 	return out, nil
+ }
+ 
++func (c *observatoryServiceClient) GetEdgePilotBurstStatus(ctx context.Context, in *GetEdgePilotBurstStatusRequest, opts ...grpc.CallOption) (*GetOutboundStatusResponse, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(GetOutboundStatusResponse)
++	err := c.cc.Invoke(ctx, ObservatoryService_GetEdgePilotBurstStatus_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
+ // ObservatoryServiceServer is the server API for ObservatoryService service.
+ // All implementations must embed UnimplementedObservatoryServiceServer
+ // for forward compatibility.
+ type ObservatoryServiceServer interface {
+ 	GetOutboundStatus(context.Context, *GetOutboundStatusRequest) (*GetOutboundStatusResponse, error)
++	GetEdgePilotBurstStatus(context.Context, *GetEdgePilotBurstStatusRequest) (*GetOutboundStatusResponse, error)
+ 	mustEmbedUnimplementedObservatoryServiceServer()
+ }
+ 
+@@ -65,6 +78,9 @@ type UnimplementedObservatoryServiceServer struct{}
+ func (UnimplementedObservatoryServiceServer) GetOutboundStatus(context.Context, *GetOutboundStatusRequest) (*GetOutboundStatusResponse, error) {
+ 	return nil, status.Error(codes.Unimplemented, "method GetOutboundStatus not implemented")
+ }
++func (UnimplementedObservatoryServiceServer) GetEdgePilotBurstStatus(context.Context, *GetEdgePilotBurstStatusRequest) (*GetOutboundStatusResponse, error) {
++	return nil, status.Error(codes.Unimplemented, "method GetEdgePilotBurstStatus not implemented")
++}
+ func (UnimplementedObservatoryServiceServer) mustEmbedUnimplementedObservatoryServiceServer() {}
+ func (UnimplementedObservatoryServiceServer) testEmbeddedByValue()                            {}
+ 
+@@ -104,6 +120,24 @@ func _ObservatoryService_GetOutboundStatus_Handler(srv interface{}, ctx context.
+ 	return interceptor(ctx, in, info, handler)
+ }
+ 
++func _ObservatoryService_GetEdgePilotBurstStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(GetEdgePilotBurstStatusRequest)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(ObservatoryServiceServer).GetEdgePilotBurstStatus(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: ObservatoryService_GetEdgePilotBurstStatus_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(ObservatoryServiceServer).GetEdgePilotBurstStatus(ctx, req.(*GetEdgePilotBurstStatusRequest))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
+ // ObservatoryService_ServiceDesc is the grpc.ServiceDesc for ObservatoryService service.
+ // It's only intended for direct use with grpc.RegisterService,
+ // and not to be introspected or modified (even as a copy)
+@@ -115,6 +149,10 @@ var ObservatoryService_ServiceDesc = grpc.ServiceDesc{
+ 			MethodName: "GetOutboundStatus",
+ 			Handler:    _ObservatoryService_GetOutboundStatus_Handler,
+ 		},
++		{
++			MethodName: "GetEdgePilotBurstStatus",
++			Handler:    _ObservatoryService_GetEdgePilotBurstStatus_Handler,
++		},
+ 	},
+ 	Streams:  []grpc.StreamDesc{},
+ 	Metadata: "app/observatory/command/command.proto",
 diff --git a/app/observatory/config.pb.go b/app/observatory/config.pb.go
 index 6fbfd1b..e8e148d 100644
 --- a/app/observatory/config.pb.go
@@ -808,7 +1010,7 @@ index 6fbfd1b..e8e148d 100644
  			NumServices:   0,
  		},
 diff --git a/app/observatory/config.proto b/app/observatory/config.proto
-index fbfabad..5f018b1 100644
+index fbfabad..53541f6 100644
 --- a/app/observatory/config.proto
 +++ b/app/observatory/config.proto
 @@ -17,6 +17,16 @@ message HealthPingMeasurementResult {
@@ -829,94 +1031,111 @@ index fbfabad..5f018b1 100644
  
  message OutboundStatus{
 diff --git a/app/router/command/command.go b/app/router/command/command.go
-index 8274d3b..9eb473b 100644
+index 8274d3b..07501ca 100644
 --- a/app/router/command/command.go
 +++ b/app/router/command/command.go
-@@ -68,17 +68,30 @@ func (s *routingServer) RemoveRule(ctx context.Context, request *RemoveRuleReque
+@@ -4,12 +4,15 @@ import (
+ 	"context"
+ 	"time"
+ 
++	"github.com/xtls/xray-core/app/router"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/features/stats"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
+ )
+ 
+ // routingServer is an implementation of RoutingService.
+@@ -81,6 +84,28 @@ func (s *routingServer) ListRule(ctx context.Context, request *ListRuleRequest)
+ 	return nil, errors.New("unsupported router implementation")
  }
  
- func (s *routingServer) ListRule(ctx context.Context, request *ListRuleRequest) (*ListRuleResponse, error) {
--	if bo, ok := s.router.(routing.Router); ok {
--		response := &ListRuleResponse{}
--		for _, v := range bo.ListRule() {
--			response.Rules = append(response.Rules, &ListRuleItem{
--				Tag:     v.GetOutboundTag(),
--				RuleTag: v.GetRuleTag(),
--			})
-+	response := &ListRuleResponse{}
-+	var rules []routing.Route
-+	if request.GetEdgepilotReadback() {
-+		if reader, ok := s.router.(interface{ EdgePilotListRules() []routing.Route }); ok {
-+			rules = reader.EdgePilotListRules()
-+			response.EdgepilotReadback = rules != nil
- 		}
--		return response, nil
- 	}
--	return nil, errors.New("unsupported router implementation")
-+	if !response.EdgepilotReadback {
-+		rules = s.router.ListRule()
++func (s *routingServer) GetEdgePilotRules(context.Context, *GetEdgePilotRulesRequest) (*GetEdgePilotRulesResponse, error) {
++	r, ok := s.router.(*router.Router)
++	if !ok {
++		return nil, status.Error(codes.Unimplemented, "EdgePilot requires the native router")
 +	}
-+	for _, v := range rules {
-+		item := &ListRuleItem{Tag: v.GetOutboundTag(), RuleTag: v.GetRuleTag()}
-+		if reader, ok := v.(interface {
-+			EdgePilotBalancer() ([]string, string, string, bool, bool)
-+		}); response.EdgepilotReadback && ok {
-+			selectors, fallback, override, leastLoad, present := reader.EdgePilotBalancer()
-+			if present {
-+				item.EdgepilotBalancer = &EdgePilotBalancer{Selectors: selectors, FallbackTag: fallback, OverrideTag: override, LeastLoad: leastLoad}
++	rules, err := r.EdgePilotListRules()
++	if err != nil {
++		return nil, status.Error(codes.FailedPrecondition, err.Error())
++	}
++	response := &GetEdgePilotRulesResponse{Rules: make([]*EdgePilotRule, 0, len(rules))}
++	for _, rule := range rules {
++		item := &EdgePilotRule{OutboundTag: rule.OutboundTag, RuleTag: rule.RuleTag}
++		if b := rule.Balancer; b != nil {
++			item.Balancer = &EdgePilotBalancer{
++				Selectors: b.Selectors, FallbackTag: b.FallbackTag, OverrideTag: b.OverrideTag, LeastLoad: b.LeastLoad,
 +			}
 +		}
 +		response.Rules = append(response.Rules, item)
 +	}
 +	return response, nil
- }
- 
++}
++
  // NewRoutingServer creates a statistics service with statistics manager.
+ func NewRoutingServer(router routing.Router, routingStats stats.Channel) RoutingServiceServer {
+ 	return &routingServer{
 diff --git a/app/router/command/command.pb.go b/app/router/command/command.pb.go
-index c767ce9..f398274 100644
+index c767ce9..202ea99 100644
 --- a/app/router/command/command.pb.go
 +++ b/app/router/command/command.pb.go
-@@ -796,9 +796,10 @@ func (*RemoveRuleResponse) Descriptor() ([]byte, []int) {
+@@ -927,6 +927,214 @@ func (x *ListRuleResponse) GetRules() []*ListRuleItem {
+ 	return nil
  }
  
- type ListRuleRequest struct {
--	state         protoimpl.MessageState `protogen:"open.v1"`
--	unknownFields protoimpl.UnknownFields
--	sizeCache     protoimpl.SizeCache
-+	state             protoimpl.MessageState `protogen:"open.v1"`
-+	EdgepilotReadback bool                   `protobuf:"varint,1,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
-+	unknownFields     protoimpl.UnknownFields
-+	sizeCache         protoimpl.SizeCache
- }
- 
- func (x *ListRuleRequest) Reset() {
-@@ -831,17 +832,93 @@ func (*ListRuleRequest) Descriptor() ([]byte, []int) {
- 	return file_app_router_command_command_proto_rawDescGZIP(), []int{14}
- }
- 
--type ListRuleItem struct {
-+func (x *ListRuleRequest) GetEdgepilotReadback() bool {
++type GetEdgePilotRulesRequest struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *GetEdgePilotRulesRequest) Reset() {
++	*x = GetEdgePilotRulesRequest{}
++	mi := &file_app_router_command_command_proto_msgTypes[17]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *GetEdgePilotRulesRequest) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*GetEdgePilotRulesRequest) ProtoMessage() {}
++
++func (x *GetEdgePilotRulesRequest) ProtoReflect() protoreflect.Message {
++	mi := &file_app_router_command_command_proto_msgTypes[17]
 +	if x != nil {
-+		return x.EdgepilotReadback
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
 +	}
-+	return false
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use GetEdgePilotRulesRequest.ProtoReflect.Descriptor instead.
++func (*GetEdgePilotRulesRequest) Descriptor() ([]byte, []int) {
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{17}
 +}
 +
 +type EdgePilotBalancer struct {
- 	state         protoimpl.MessageState `protogen:"open.v1"`
--	Tag           string                 `protobuf:"bytes,1,opt,name=tag,proto3" json:"tag,omitempty"`
--	RuleTag       string                 `protobuf:"bytes,2,opt,name=ruleTag,proto3" json:"ruleTag,omitempty"`
++	state         protoimpl.MessageState `protogen:"open.v1"`
 +	Selectors     []string               `protobuf:"bytes,1,rep,name=selectors,proto3" json:"selectors,omitempty"`
 +	FallbackTag   string                 `protobuf:"bytes,2,opt,name=fallback_tag,json=fallbackTag,proto3" json:"fallback_tag,omitempty"`
 +	OverrideTag   string                 `protobuf:"bytes,3,opt,name=override_tag,json=overrideTag,proto3" json:"override_tag,omitempty"`
 +	LeastLoad     bool                   `protobuf:"varint,4,opt,name=least_load,json=leastLoad,proto3" json:"least_load,omitempty"`
- 	unknownFields protoimpl.UnknownFields
- 	sizeCache     protoimpl.SizeCache
- }
- 
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
 +func (x *EdgePilotBalancer) Reset() {
 +	*x = EdgePilotBalancer{}
-+	mi := &file_app_router_command_command_proto_msgTypes[15]
++	mi := &file_app_router_command_command_proto_msgTypes[18]
 +	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 +	ms.StoreMessageInfo(mi)
 +}
@@ -928,7 +1147,7 @@ index c767ce9..f398274 100644
 +func (*EdgePilotBalancer) ProtoMessage() {}
 +
 +func (x *EdgePilotBalancer) ProtoReflect() protoreflect.Message {
-+	mi := &file_app_router_command_command_proto_msgTypes[15]
++	mi := &file_app_router_command_command_proto_msgTypes[18]
 +	if x != nil {
 +		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 +		if ms.LoadMessageInfo() == nil {
@@ -941,7 +1160,7 @@ index c767ce9..f398274 100644
 +
 +// Deprecated: Use EdgePilotBalancer.ProtoReflect.Descriptor instead.
 +func (*EdgePilotBalancer) Descriptor() ([]byte, []int) {
-+	return file_app_router_command_command_proto_rawDescGZIP(), []int{15}
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{18}
 +}
 +
 +func (x *EdgePilotBalancer) GetSelectors() []string {
@@ -972,194 +1191,212 @@ index c767ce9..f398274 100644
 +	return false
 +}
 +
-+type ListRuleItem struct {
-+	state             protoimpl.MessageState `protogen:"open.v1"`
-+	Tag               string                 `protobuf:"bytes,1,opt,name=tag,proto3" json:"tag,omitempty"`
-+	RuleTag           string                 `protobuf:"bytes,2,opt,name=ruleTag,proto3" json:"ruleTag,omitempty"`
-+	EdgepilotBalancer *EdgePilotBalancer     `protobuf:"bytes,3,opt,name=edgepilot_balancer,json=edgepilotBalancer,proto3" json:"edgepilot_balancer,omitempty"`
-+	unknownFields     protoimpl.UnknownFields
-+	sizeCache         protoimpl.SizeCache
++type EdgePilotRule struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	OutboundTag   string                 `protobuf:"bytes,1,opt,name=outbound_tag,json=outboundTag,proto3" json:"outbound_tag,omitempty"`
++	RuleTag       string                 `protobuf:"bytes,2,opt,name=rule_tag,json=ruleTag,proto3" json:"rule_tag,omitempty"`
++	Balancer      *EdgePilotBalancer     `protobuf:"bytes,3,opt,name=balancer,proto3" json:"balancer,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
 +}
 +
- func (x *ListRuleItem) Reset() {
- 	*x = ListRuleItem{}
--	mi := &file_app_router_command_command_proto_msgTypes[15]
-+	mi := &file_app_router_command_command_proto_msgTypes[16]
- 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
- 	ms.StoreMessageInfo(mi)
- }
-@@ -853,7 +930,7 @@ func (x *ListRuleItem) String() string {
- func (*ListRuleItem) ProtoMessage() {}
- 
- func (x *ListRuleItem) ProtoReflect() protoreflect.Message {
--	mi := &file_app_router_command_command_proto_msgTypes[15]
-+	mi := &file_app_router_command_command_proto_msgTypes[16]
- 	if x != nil {
- 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
- 		if ms.LoadMessageInfo() == nil {
-@@ -866,7 +943,7 @@ func (x *ListRuleItem) ProtoReflect() protoreflect.Message {
- 
- // Deprecated: Use ListRuleItem.ProtoReflect.Descriptor instead.
- func (*ListRuleItem) Descriptor() ([]byte, []int) {
--	return file_app_router_command_command_proto_rawDescGZIP(), []int{15}
-+	return file_app_router_command_command_proto_rawDescGZIP(), []int{16}
- }
- 
- func (x *ListRuleItem) GetTag() string {
-@@ -883,16 +960,24 @@ func (x *ListRuleItem) GetRuleTag() string {
- 	return ""
- }
- 
-+func (x *ListRuleItem) GetEdgepilotBalancer() *EdgePilotBalancer {
++func (x *EdgePilotRule) Reset() {
++	*x = EdgePilotRule{}
++	mi := &file_app_router_command_command_proto_msgTypes[19]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *EdgePilotRule) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*EdgePilotRule) ProtoMessage() {}
++
++func (x *EdgePilotRule) ProtoReflect() protoreflect.Message {
++	mi := &file_app_router_command_command_proto_msgTypes[19]
 +	if x != nil {
-+		return x.EdgepilotBalancer
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use EdgePilotRule.ProtoReflect.Descriptor instead.
++func (*EdgePilotRule) Descriptor() ([]byte, []int) {
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{19}
++}
++
++func (x *EdgePilotRule) GetOutboundTag() string {
++	if x != nil {
++		return x.OutboundTag
++	}
++	return ""
++}
++
++func (x *EdgePilotRule) GetRuleTag() string {
++	if x != nil {
++		return x.RuleTag
++	}
++	return ""
++}
++
++func (x *EdgePilotRule) GetBalancer() *EdgePilotBalancer {
++	if x != nil {
++		return x.Balancer
 +	}
 +	return nil
 +}
 +
- type ListRuleResponse struct {
--	state         protoimpl.MessageState `protogen:"open.v1"`
--	Rules         []*ListRuleItem        `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
--	unknownFields protoimpl.UnknownFields
--	sizeCache     protoimpl.SizeCache
-+	state             protoimpl.MessageState `protogen:"open.v1"`
-+	Rules             []*ListRuleItem        `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
-+	EdgepilotReadback bool                   `protobuf:"varint,2,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
-+	unknownFields     protoimpl.UnknownFields
-+	sizeCache         protoimpl.SizeCache
- }
- 
- func (x *ListRuleResponse) Reset() {
- 	*x = ListRuleResponse{}
--	mi := &file_app_router_command_command_proto_msgTypes[16]
-+	mi := &file_app_router_command_command_proto_msgTypes[17]
- 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
- 	ms.StoreMessageInfo(mi)
- }
-@@ -904,7 +989,7 @@ func (x *ListRuleResponse) String() string {
- func (*ListRuleResponse) ProtoMessage() {}
- 
- func (x *ListRuleResponse) ProtoReflect() protoreflect.Message {
--	mi := &file_app_router_command_command_proto_msgTypes[16]
-+	mi := &file_app_router_command_command_proto_msgTypes[17]
- 	if x != nil {
- 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
- 		if ms.LoadMessageInfo() == nil {
-@@ -917,7 +1002,7 @@ func (x *ListRuleResponse) ProtoReflect() protoreflect.Message {
- 
- // Deprecated: Use ListRuleResponse.ProtoReflect.Descriptor instead.
- func (*ListRuleResponse) Descriptor() ([]byte, []int) {
--	return file_app_router_command_command_proto_rawDescGZIP(), []int{16}
-+	return file_app_router_command_command_proto_rawDescGZIP(), []int{17}
- }
- 
- func (x *ListRuleResponse) GetRules() []*ListRuleItem {
-@@ -927,6 +1012,13 @@ func (x *ListRuleResponse) GetRules() []*ListRuleItem {
- 	return nil
- }
- 
-+func (x *ListRuleResponse) GetEdgepilotReadback() bool {
++type GetEdgePilotRulesResponse struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Rules         []*EdgePilotRule       `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *GetEdgePilotRulesResponse) Reset() {
++	*x = GetEdgePilotRulesResponse{}
++	mi := &file_app_router_command_command_proto_msgTypes[20]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *GetEdgePilotRulesResponse) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*GetEdgePilotRulesResponse) ProtoMessage() {}
++
++func (x *GetEdgePilotRulesResponse) ProtoReflect() protoreflect.Message {
++	mi := &file_app_router_command_command_proto_msgTypes[20]
 +	if x != nil {
-+		return x.EdgepilotReadback
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
 +	}
-+	return false
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use GetEdgePilotRulesResponse.ProtoReflect.Descriptor instead.
++func (*GetEdgePilotRulesResponse) Descriptor() ([]byte, []int) {
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{20}
++}
++
++func (x *GetEdgePilotRulesResponse) GetRules() []*EdgePilotRule {
++	if x != nil {
++		return x.Rules
++	}
++	return nil
 +}
 +
  type Config struct {
  	state         protoimpl.MessageState `protogen:"open.v1"`
  	unknownFields protoimpl.UnknownFields
-@@ -935,7 +1027,7 @@ type Config struct {
+@@ -935,7 +1143,7 @@ type Config struct {
  
  func (x *Config) Reset() {
  	*x = Config{}
 -	mi := &file_app_router_command_command_proto_msgTypes[17]
-+	mi := &file_app_router_command_command_proto_msgTypes[18]
++	mi := &file_app_router_command_command_proto_msgTypes[21]
  	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
  	ms.StoreMessageInfo(mi)
  }
-@@ -947,7 +1039,7 @@ func (x *Config) String() string {
+@@ -947,7 +1155,7 @@ func (x *Config) String() string {
  func (*Config) ProtoMessage() {}
  
  func (x *Config) ProtoReflect() protoreflect.Message {
 -	mi := &file_app_router_command_command_proto_msgTypes[17]
-+	mi := &file_app_router_command_command_proto_msgTypes[18]
++	mi := &file_app_router_command_command_proto_msgTypes[21]
  	if x != nil {
  		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
  		if ms.LoadMessageInfo() == nil {
-@@ -960,7 +1052,7 @@ func (x *Config) ProtoReflect() protoreflect.Message {
+@@ -960,7 +1168,7 @@ func (x *Config) ProtoReflect() protoreflect.Message {
  
  // Deprecated: Use Config.ProtoReflect.Descriptor instead.
  func (*Config) Descriptor() ([]byte, []int) {
 -	return file_app_router_command_command_proto_rawDescGZIP(), []int{17}
-+	return file_app_router_command_command_proto_rawDescGZIP(), []int{18}
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{21}
  }
  
  var File_app_router_command_command_proto protoreflect.FileDescriptor
-@@ -1025,13 +1117,22 @@ const file_app_router_command_command_proto_rawDesc = "" +
- 	"\x0fAddRuleResponse\"-\n" +
- 	"\x11RemoveRuleRequest\x12\x18\n" +
- 	"\aruleTag\x18\x01 \x01(\tR\aruleTag\"\x14\n" +
--	"\x12RemoveRuleResponse\"\x11\n" +
--	"\x0fListRuleRequest\":\n" +
-+	"\x12RemoveRuleResponse\"@\n" +
-+	"\x0fListRuleRequest\x12-\n" +
-+	"\x12edgepilot_readback\x18\x01 \x01(\bR\x11edgepilotReadback\"\x96\x01\n" +
+@@ -1031,8 +1239,21 @@ const file_app_router_command_command_proto_rawDesc = "" +
+ 	"\x03tag\x18\x01 \x01(\tR\x03tag\x12\x18\n" +
+ 	"\aruleTag\x18\x02 \x01(\tR\aruleTag\"O\n" +
+ 	"\x10ListRuleResponse\x12;\n" +
+-	"\x05rules\x18\x01 \x03(\v2%.xray.app.router.command.ListRuleItemR\x05rules\"\b\n" +
+-	"\x06Config2\xa2\x06\n" +
++	"\x05rules\x18\x01 \x03(\v2%.xray.app.router.command.ListRuleItemR\x05rules\"\x1a\n" +
++	"\x18GetEdgePilotRulesRequest\"\x96\x01\n" +
 +	"\x11EdgePilotBalancer\x12\x1c\n" +
 +	"\tselectors\x18\x01 \x03(\tR\tselectors\x12!\n" +
 +	"\ffallback_tag\x18\x02 \x01(\tR\vfallbackTag\x12!\n" +
 +	"\foverride_tag\x18\x03 \x01(\tR\voverrideTag\x12\x1d\n" +
 +	"\n" +
 +	"least_load\x18\x04 \x01(\bR\tleastLoad\"\x95\x01\n" +
- 	"\fListRuleItem\x12\x10\n" +
- 	"\x03tag\x18\x01 \x01(\tR\x03tag\x12\x18\n" +
--	"\aruleTag\x18\x02 \x01(\tR\aruleTag\"O\n" +
-+	"\aruleTag\x18\x02 \x01(\tR\aruleTag\x12Y\n" +
-+	"\x12edgepilot_balancer\x18\x03 \x01(\v2*.xray.app.router.command.EdgePilotBalancerR\x11edgepilotBalancer\"~\n" +
- 	"\x10ListRuleResponse\x12;\n" +
--	"\x05rules\x18\x01 \x03(\v2%.xray.app.router.command.ListRuleItemR\x05rules\"\b\n" +
-+	"\x05rules\x18\x01 \x03(\v2%.xray.app.router.command.ListRuleItemR\x05rules\x12-\n" +
-+	"\x12edgepilot_readback\x18\x02 \x01(\bR\x11edgepilotReadback\"\b\n" +
- 	"\x06Config2\xa2\x06\n" +
++	"\rEdgePilotRule\x12!\n" +
++	"\foutbound_tag\x18\x01 \x01(\tR\voutboundTag\x12\x19\n" +
++	"\brule_tag\x18\x02 \x01(\tR\aruleTag\x12F\n" +
++	"\bbalancer\x18\x03 \x01(\v2*.xray.app.router.command.EdgePilotBalancerR\bbalancer\"Y\n" +
++	"\x19GetEdgePilotRulesResponse\x12<\n" +
++	"\x05rules\x18\x01 \x03(\v2&.xray.app.router.command.EdgePilotRuleR\x05rules\"\b\n" +
++	"\x06Config2\xa0\a\n" +
  	"\x0eRoutingService\x12{\n" +
  	"\x15SubscribeRoutingStats\x125.xray.app.router.command.SubscribeRoutingStatsRequest\x1a'.xray.app.router.command.RoutingContext\"\x000\x01\x12a\n" +
-@@ -1056,7 +1157,7 @@ func file_app_router_command_command_proto_rawDescGZIP() []byte {
+ 	"\tTestRoute\x12).xray.app.router.command.TestRouteRequest\x1a'.xray.app.router.command.RoutingContext\"\x00\x12v\n" +
+@@ -1041,7 +1262,8 @@ const file_app_router_command_command_proto_rawDesc = "" +
+ 	"\aAddRule\x12'.xray.app.router.command.AddRuleRequest\x1a(.xray.app.router.command.AddRuleResponse\"\x00\x12g\n" +
+ 	"\n" +
+ 	"RemoveRule\x12*.xray.app.router.command.RemoveRuleRequest\x1a+.xray.app.router.command.RemoveRuleResponse\"\x00\x12a\n" +
+-	"\bListRule\x12(.xray.app.router.command.ListRuleRequest\x1a).xray.app.router.command.ListRuleResponse\"\x00Bg\n" +
++	"\bListRule\x12(.xray.app.router.command.ListRuleRequest\x1a).xray.app.router.command.ListRuleResponse\"\x00\x12|\n" +
++	"\x11GetEdgePilotRules\x121.xray.app.router.command.GetEdgePilotRulesRequest\x1a2.xray.app.router.command.GetEdgePilotRulesResponse\"\x00Bg\n" +
+ 	"\x1bcom.xray.app.router.commandP\x01Z,github.com/xtls/xray-core/app/router/command\xaa\x02\x17Xray.App.Router.Commandb\x06proto3"
+ 
+ var (
+@@ -1056,7 +1278,7 @@ func file_app_router_command_command_proto_rawDescGZIP() []byte {
  	return file_app_router_command_command_proto_rawDescData
  }
  
 -var file_app_router_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
-+var file_app_router_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
++var file_app_router_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
  var file_app_router_command_command_proto_goTypes = []any{
  	(*RoutingContext)(nil),                 // 0: xray.app.router.command.RoutingContext
  	(*SubscribeRoutingStatsRequest)(nil),   // 1: xray.app.router.command.SubscribeRoutingStatsRequest
-@@ -1073,41 +1174,43 @@ var file_app_router_command_command_proto_goTypes = []any{
- 	(*RemoveRuleRequest)(nil),              // 12: xray.app.router.command.RemoveRuleRequest
- 	(*RemoveRuleResponse)(nil),             // 13: xray.app.router.command.RemoveRuleResponse
+@@ -1075,39 +1297,47 @@ var file_app_router_command_command_proto_goTypes = []any{
  	(*ListRuleRequest)(nil),                // 14: xray.app.router.command.ListRuleRequest
--	(*ListRuleItem)(nil),                   // 15: xray.app.router.command.ListRuleItem
--	(*ListRuleResponse)(nil),               // 16: xray.app.router.command.ListRuleResponse
+ 	(*ListRuleItem)(nil),                   // 15: xray.app.router.command.ListRuleItem
+ 	(*ListRuleResponse)(nil),               // 16: xray.app.router.command.ListRuleResponse
 -	(*Config)(nil),                         // 17: xray.app.router.command.Config
 -	nil,                                    // 18: xray.app.router.command.RoutingContext.AttributesEntry
 -	(net.Network)(0),                       // 19: xray.common.net.Network
 -	(*serial.TypedMessage)(nil),            // 20: xray.common.serial.TypedMessage
-+	(*EdgePilotBalancer)(nil),              // 15: xray.app.router.command.EdgePilotBalancer
-+	(*ListRuleItem)(nil),                   // 16: xray.app.router.command.ListRuleItem
-+	(*ListRuleResponse)(nil),               // 17: xray.app.router.command.ListRuleResponse
-+	(*Config)(nil),                         // 18: xray.app.router.command.Config
-+	nil,                                    // 19: xray.app.router.command.RoutingContext.AttributesEntry
-+	(net.Network)(0),                       // 20: xray.common.net.Network
-+	(*serial.TypedMessage)(nil),            // 21: xray.common.serial.TypedMessage
++	(*GetEdgePilotRulesRequest)(nil),       // 17: xray.app.router.command.GetEdgePilotRulesRequest
++	(*EdgePilotBalancer)(nil),              // 18: xray.app.router.command.EdgePilotBalancer
++	(*EdgePilotRule)(nil),                  // 19: xray.app.router.command.EdgePilotRule
++	(*GetEdgePilotRulesResponse)(nil),      // 20: xray.app.router.command.GetEdgePilotRulesResponse
++	(*Config)(nil),                         // 21: xray.app.router.command.Config
++	nil,                                    // 22: xray.app.router.command.RoutingContext.AttributesEntry
++	(net.Network)(0),                       // 23: xray.common.net.Network
++	(*serial.TypedMessage)(nil),            // 24: xray.common.serial.TypedMessage
  }
  var file_app_router_command_command_proto_depIdxs = []int32{
 -	19, // 0: xray.app.router.command.RoutingContext.Network:type_name -> xray.common.net.Network
 -	18, // 1: xray.app.router.command.RoutingContext.Attributes:type_name -> xray.app.router.command.RoutingContext.AttributesEntry
-+	20, // 0: xray.app.router.command.RoutingContext.Network:type_name -> xray.common.net.Network
-+	19, // 1: xray.app.router.command.RoutingContext.Attributes:type_name -> xray.app.router.command.RoutingContext.AttributesEntry
++	23, // 0: xray.app.router.command.RoutingContext.Network:type_name -> xray.common.net.Network
++	22, // 1: xray.app.router.command.RoutingContext.Attributes:type_name -> xray.app.router.command.RoutingContext.AttributesEntry
  	0,  // 2: xray.app.router.command.TestRouteRequest.RoutingContext:type_name -> xray.app.router.command.RoutingContext
  	4,  // 3: xray.app.router.command.BalancerMsg.override:type_name -> xray.app.router.command.OverrideInfo
  	3,  // 4: xray.app.router.command.BalancerMsg.principle_target:type_name -> xray.app.router.command.PrincipleTargetInfo
  	5,  // 5: xray.app.router.command.GetBalancerInfoResponse.balancer:type_name -> xray.app.router.command.BalancerMsg
 -	20, // 6: xray.app.router.command.AddRuleRequest.config:type_name -> xray.common.serial.TypedMessage
--	15, // 7: xray.app.router.command.ListRuleResponse.rules:type_name -> xray.app.router.command.ListRuleItem
++	24, // 6: xray.app.router.command.AddRuleRequest.config:type_name -> xray.common.serial.TypedMessage
+ 	15, // 7: xray.app.router.command.ListRuleResponse.rules:type_name -> xray.app.router.command.ListRuleItem
 -	1,  // 8: xray.app.router.command.RoutingService.SubscribeRoutingStats:input_type -> xray.app.router.command.SubscribeRoutingStatsRequest
 -	2,  // 9: xray.app.router.command.RoutingService.TestRoute:input_type -> xray.app.router.command.TestRouteRequest
 -	6,  // 10: xray.app.router.command.RoutingService.GetBalancerInfo:input_type -> xray.app.router.command.GetBalancerInfoRequest
@@ -1179,52 +1416,50 @@ index c767ce9..f398274 100644
 -	8,  // [8:8] is the sub-list for extension type_name
 -	8,  // [8:8] is the sub-list for extension extendee
 -	0,  // [0:8] is the sub-list for field type_name
-+	21, // 6: xray.app.router.command.AddRuleRequest.config:type_name -> xray.common.serial.TypedMessage
-+	15, // 7: xray.app.router.command.ListRuleItem.edgepilot_balancer:type_name -> xray.app.router.command.EdgePilotBalancer
-+	16, // 8: xray.app.router.command.ListRuleResponse.rules:type_name -> xray.app.router.command.ListRuleItem
-+	1,  // 9: xray.app.router.command.RoutingService.SubscribeRoutingStats:input_type -> xray.app.router.command.SubscribeRoutingStatsRequest
-+	2,  // 10: xray.app.router.command.RoutingService.TestRoute:input_type -> xray.app.router.command.TestRouteRequest
-+	6,  // 11: xray.app.router.command.RoutingService.GetBalancerInfo:input_type -> xray.app.router.command.GetBalancerInfoRequest
-+	8,  // 12: xray.app.router.command.RoutingService.OverrideBalancerTarget:input_type -> xray.app.router.command.OverrideBalancerTargetRequest
-+	10, // 13: xray.app.router.command.RoutingService.AddRule:input_type -> xray.app.router.command.AddRuleRequest
-+	12, // 14: xray.app.router.command.RoutingService.RemoveRule:input_type -> xray.app.router.command.RemoveRuleRequest
-+	14, // 15: xray.app.router.command.RoutingService.ListRule:input_type -> xray.app.router.command.ListRuleRequest
-+	0,  // 16: xray.app.router.command.RoutingService.SubscribeRoutingStats:output_type -> xray.app.router.command.RoutingContext
-+	0,  // 17: xray.app.router.command.RoutingService.TestRoute:output_type -> xray.app.router.command.RoutingContext
-+	7,  // 18: xray.app.router.command.RoutingService.GetBalancerInfo:output_type -> xray.app.router.command.GetBalancerInfoResponse
-+	9,  // 19: xray.app.router.command.RoutingService.OverrideBalancerTarget:output_type -> xray.app.router.command.OverrideBalancerTargetResponse
-+	11, // 20: xray.app.router.command.RoutingService.AddRule:output_type -> xray.app.router.command.AddRuleResponse
-+	13, // 21: xray.app.router.command.RoutingService.RemoveRule:output_type -> xray.app.router.command.RemoveRuleResponse
-+	17, // 22: xray.app.router.command.RoutingService.ListRule:output_type -> xray.app.router.command.ListRuleResponse
-+	16, // [16:23] is the sub-list for method output_type
-+	9,  // [9:16] is the sub-list for method input_type
-+	9,  // [9:9] is the sub-list for extension type_name
-+	9,  // [9:9] is the sub-list for extension extendee
-+	0,  // [0:9] is the sub-list for field type_name
++	18, // 8: xray.app.router.command.EdgePilotRule.balancer:type_name -> xray.app.router.command.EdgePilotBalancer
++	19, // 9: xray.app.router.command.GetEdgePilotRulesResponse.rules:type_name -> xray.app.router.command.EdgePilotRule
++	1,  // 10: xray.app.router.command.RoutingService.SubscribeRoutingStats:input_type -> xray.app.router.command.SubscribeRoutingStatsRequest
++	2,  // 11: xray.app.router.command.RoutingService.TestRoute:input_type -> xray.app.router.command.TestRouteRequest
++	6,  // 12: xray.app.router.command.RoutingService.GetBalancerInfo:input_type -> xray.app.router.command.GetBalancerInfoRequest
++	8,  // 13: xray.app.router.command.RoutingService.OverrideBalancerTarget:input_type -> xray.app.router.command.OverrideBalancerTargetRequest
++	10, // 14: xray.app.router.command.RoutingService.AddRule:input_type -> xray.app.router.command.AddRuleRequest
++	12, // 15: xray.app.router.command.RoutingService.RemoveRule:input_type -> xray.app.router.command.RemoveRuleRequest
++	14, // 16: xray.app.router.command.RoutingService.ListRule:input_type -> xray.app.router.command.ListRuleRequest
++	17, // 17: xray.app.router.command.RoutingService.GetEdgePilotRules:input_type -> xray.app.router.command.GetEdgePilotRulesRequest
++	0,  // 18: xray.app.router.command.RoutingService.SubscribeRoutingStats:output_type -> xray.app.router.command.RoutingContext
++	0,  // 19: xray.app.router.command.RoutingService.TestRoute:output_type -> xray.app.router.command.RoutingContext
++	7,  // 20: xray.app.router.command.RoutingService.GetBalancerInfo:output_type -> xray.app.router.command.GetBalancerInfoResponse
++	9,  // 21: xray.app.router.command.RoutingService.OverrideBalancerTarget:output_type -> xray.app.router.command.OverrideBalancerTargetResponse
++	11, // 22: xray.app.router.command.RoutingService.AddRule:output_type -> xray.app.router.command.AddRuleResponse
++	13, // 23: xray.app.router.command.RoutingService.RemoveRule:output_type -> xray.app.router.command.RemoveRuleResponse
++	16, // 24: xray.app.router.command.RoutingService.ListRule:output_type -> xray.app.router.command.ListRuleResponse
++	20, // 25: xray.app.router.command.RoutingService.GetEdgePilotRules:output_type -> xray.app.router.command.GetEdgePilotRulesResponse
++	18, // [18:26] is the sub-list for method output_type
++	10, // [10:18] is the sub-list for method input_type
++	10, // [10:10] is the sub-list for extension type_name
++	10, // [10:10] is the sub-list for extension extendee
++	0,  // [0:10] is the sub-list for field type_name
  }
  
  func init() { file_app_router_command_command_proto_init() }
-@@ -1121,7 +1224,7 @@ func file_app_router_command_command_proto_init() {
+@@ -1121,7 +1351,7 @@ func file_app_router_command_command_proto_init() {
  			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
  			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_router_command_command_proto_rawDesc), len(file_app_router_command_command_proto_rawDesc)),
  			NumEnums:      0,
 -			NumMessages:   19,
-+			NumMessages:   20,
++			NumMessages:   23,
  			NumExtensions: 0,
  			NumServices:   1,
  		},
 diff --git a/app/router/command/command.proto b/app/router/command/command.proto
-index c9e604a..ee9d3fb 100644
+index c9e604a..73028eb 100644
 --- a/app/router/command/command.proto
 +++ b/app/router/command/command.proto
-@@ -105,15 +105,26 @@ message RemoveRuleRequest {
+@@ -116,6 +116,25 @@ message ListRuleResponse{
+   repeated ListRuleItem rules = 1;
+ }
  
- message RemoveRuleResponse {}
- 
--message ListRuleRequest {}
-+message ListRuleRequest {
-+  bool edgepilot_readback = 1;
-+}
++message GetEdgePilotRulesRequest {}
 +
 +message EdgePilotBalancer {
 +  repeated string selectors = 1;
@@ -1232,25 +1467,125 @@ index c9e604a..ee9d3fb 100644
 +  string override_tag = 3;
 +  bool least_load = 4;
 +}
- 
- message ListRuleItem {
-   string tag = 1;
-   string ruleTag = 2;
-+  EdgePilotBalancer edgepilot_balancer = 3;
- }
- 
- message ListRuleResponse{
-   repeated ListRuleItem rules = 1;
-+  bool edgepilot_readback = 2;
- }
- 
++
++message EdgePilotRule {
++  string outbound_tag = 1;
++  string rule_tag = 2;
++  EdgePilotBalancer balancer = 3;
++}
++
++message GetEdgePilotRulesResponse {
++  repeated EdgePilotRule rules = 1;
++}
++
  service RoutingService {
+   rpc SubscribeRoutingStats(SubscribeRoutingStatsRequest)
+       returns (stream RoutingContext) {}
+@@ -128,6 +147,7 @@ service RoutingService {
+   rpc RemoveRule(RemoveRuleRequest) returns (RemoveRuleResponse) {}
+ 
+   rpc ListRule(ListRuleRequest) returns (ListRuleResponse) {}
++  rpc GetEdgePilotRules(GetEdgePilotRulesRequest) returns (GetEdgePilotRulesResponse) {}
+ }
+ 
+ message Config {}
+diff --git a/app/router/command/command_grpc.pb.go b/app/router/command/command_grpc.pb.go
+index 83263fe..eb6bf1d 100644
+--- a/app/router/command/command_grpc.pb.go
++++ b/app/router/command/command_grpc.pb.go
+@@ -26,6 +26,7 @@ const (
+ 	RoutingService_AddRule_FullMethodName                = "/xray.app.router.command.RoutingService/AddRule"
+ 	RoutingService_RemoveRule_FullMethodName             = "/xray.app.router.command.RoutingService/RemoveRule"
+ 	RoutingService_ListRule_FullMethodName               = "/xray.app.router.command.RoutingService/ListRule"
++	RoutingService_GetEdgePilotRules_FullMethodName      = "/xray.app.router.command.RoutingService/GetEdgePilotRules"
+ )
+ 
+ // RoutingServiceClient is the client API for RoutingService service.
+@@ -39,6 +40,7 @@ type RoutingServiceClient interface {
+ 	AddRule(ctx context.Context, in *AddRuleRequest, opts ...grpc.CallOption) (*AddRuleResponse, error)
+ 	RemoveRule(ctx context.Context, in *RemoveRuleRequest, opts ...grpc.CallOption) (*RemoveRuleResponse, error)
+ 	ListRule(ctx context.Context, in *ListRuleRequest, opts ...grpc.CallOption) (*ListRuleResponse, error)
++	GetEdgePilotRules(ctx context.Context, in *GetEdgePilotRulesRequest, opts ...grpc.CallOption) (*GetEdgePilotRulesResponse, error)
+ }
+ 
+ type routingServiceClient struct {
+@@ -128,6 +130,16 @@ func (c *routingServiceClient) ListRule(ctx context.Context, in *ListRuleRequest
+ 	return out, nil
+ }
+ 
++func (c *routingServiceClient) GetEdgePilotRules(ctx context.Context, in *GetEdgePilotRulesRequest, opts ...grpc.CallOption) (*GetEdgePilotRulesResponse, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(GetEdgePilotRulesResponse)
++	err := c.cc.Invoke(ctx, RoutingService_GetEdgePilotRules_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
+ // RoutingServiceServer is the server API for RoutingService service.
+ // All implementations must embed UnimplementedRoutingServiceServer
+ // for forward compatibility.
+@@ -139,6 +151,7 @@ type RoutingServiceServer interface {
+ 	AddRule(context.Context, *AddRuleRequest) (*AddRuleResponse, error)
+ 	RemoveRule(context.Context, *RemoveRuleRequest) (*RemoveRuleResponse, error)
+ 	ListRule(context.Context, *ListRuleRequest) (*ListRuleResponse, error)
++	GetEdgePilotRules(context.Context, *GetEdgePilotRulesRequest) (*GetEdgePilotRulesResponse, error)
+ 	mustEmbedUnimplementedRoutingServiceServer()
+ }
+ 
+@@ -170,6 +183,9 @@ func (UnimplementedRoutingServiceServer) RemoveRule(context.Context, *RemoveRule
+ func (UnimplementedRoutingServiceServer) ListRule(context.Context, *ListRuleRequest) (*ListRuleResponse, error) {
+ 	return nil, status.Error(codes.Unimplemented, "method ListRule not implemented")
+ }
++func (UnimplementedRoutingServiceServer) GetEdgePilotRules(context.Context, *GetEdgePilotRulesRequest) (*GetEdgePilotRulesResponse, error) {
++	return nil, status.Error(codes.Unimplemented, "method GetEdgePilotRules not implemented")
++}
+ func (UnimplementedRoutingServiceServer) mustEmbedUnimplementedRoutingServiceServer() {}
+ func (UnimplementedRoutingServiceServer) testEmbeddedByValue()                        {}
+ 
+@@ -310,6 +326,24 @@ func _RoutingService_ListRule_Handler(srv interface{}, ctx context.Context, dec
+ 	return interceptor(ctx, in, info, handler)
+ }
+ 
++func _RoutingService_GetEdgePilotRules_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(GetEdgePilotRulesRequest)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(RoutingServiceServer).GetEdgePilotRules(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: RoutingService_GetEdgePilotRules_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(RoutingServiceServer).GetEdgePilotRules(ctx, req.(*GetEdgePilotRulesRequest))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
+ // RoutingService_ServiceDesc is the grpc.ServiceDesc for RoutingService service.
+ // It's only intended for direct use with grpc.RegisterService,
+ // and not to be introspected or modified (even as a copy)
+@@ -341,6 +375,10 @@ var RoutingService_ServiceDesc = grpc.ServiceDesc{
+ 			MethodName: "ListRule",
+ 			Handler:    _RoutingService_ListRule_Handler,
+ 		},
++		{
++			MethodName: "GetEdgePilotRules",
++			Handler:    _RoutingService_GetEdgePilotRules_Handler,
++		},
+ 	},
+ 	Streams: []grpc.StreamDesc{
+ 		{
 diff --git a/app/router/edgepilot_readback_test.go b/app/router/edgepilot_readback_test.go
 new file mode 100644
-index 0000000..0c622e5
+index 0000000..1d5f9c2
 --- /dev/null
 +++ b/app/router/edgepilot_readback_test.go
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,31 @@
 +package router
 +
 +import (
@@ -1264,24 +1599,26 @@ index 0000000..0c622e5
 +	r := &Router{}
 +	r.rules.Store(&[]*Rule{{RuleTag: "active", Balancer: b}, {RuleTag: "blocked", Tag: "block"}})
 +	r.balancers.Store(&map[string]*Balancer{"unrelated": {selectors: []string{"frozen"}}})
-+	read := r.EdgePilotListRules()
-+	selectors, fallback, override, leastLoad, present := read[0].(*Route).EdgePilotBalancer()
-+	if !present || !leastLoad || fallback != "fallback" || override != "override" || !slices.Equal(selectors, []string{"enabled"}) {
-+		t.Fatalf("unexpected balancer %v %q %q %v %v", selectors, fallback, override, leastLoad, present)
++	read, err := r.EdgePilotListRules()
++	if err != nil || len(read) != 2 {
++		t.Fatalf("unexpected readback %v: %v", read, err)
 +	}
-+	selectors[0] = "mutated"
++	active, blocked := read[0], read[1]
++	actual := active.Balancer
++	if active.RuleTag != "active" || actual == nil || !actual.LeastLoad ||
++		actual.FallbackTag != "fallback" || actual.OverrideTag != "override" || !slices.Equal(actual.Selectors, []string{"enabled"}) {
++		t.Fatalf("unexpected balancer %+v", actual)
++	}
++	actual.Selectors[0] = "mutated"
 +	if b.selectors[0] != "enabled" {
 +		t.Fatal("readback shares routing memory")
 +	}
-+	if _, _, _, _, present := read[1].(*Route).EdgePilotBalancer(); present {
-+		t.Fatal("blocked rule has no balancer")
-+	}
-+	if _, _, _, _, present := r.ListRule()[0].(*Route).EdgePilotBalancer(); present {
-+		t.Fatal("legacy listing should omit balancer readback")
++	if blocked.RuleTag != "blocked" || blocked.OutboundTag != "block" || blocked.Balancer != nil {
++		t.Fatalf("unexpected blocked rule %+v", blocked)
 +	}
 +}
 diff --git a/app/router/router.go b/app/router/router.go
-index 41c463e..cb1c276 100644
+index aac0f8e..50c1dba 100644
 --- a/app/router/router.go
 +++ b/app/router/router.go
 @@ -3,6 +3,7 @@ package router
@@ -1292,56 +1629,54 @@ index 41c463e..cb1c276 100644
  	"sync"
  	"sync/atomic"
  
-@@ -36,6 +37,7 @@ type Route struct {
- 	outboundGroupTags []string
- 	outboundTag       string
- 	ruleTag           string
-+	balancer          *Balancer
- }
- 
- // Init initializes the Router.
-@@ -191,17 +193,42 @@ func (r *Router) RemoveRule(tag string) error {
- 
- // ListRule implements routing.Router
- func (r *Router) ListRule() []routing.Route {
-+	return r.listRule(false)
-+}
-+
-+func (r *Router) EdgePilotListRules() []routing.Route {
-+	// Script routing does not dispatch through these immutable rules.
-+	if r.script != nil {
-+		return nil
-+	}
-+	return r.listRule(true)
-+}
-+
-+func (r *Router) listRule(readback bool) []routing.Route {
- 	rules := *r.rules.Load()
- 	ruleList := make([]routing.Route, 0, len(rules))
- 	for _, rule := range rules {
--		ruleList = append(ruleList, &Route{
-+		entry := &Route{
- 			outboundTag: rule.Tag,
- 			ruleTag:     rule.RuleTag,
--		})
-+		}
-+		if readback {
-+			entry.balancer = rule.Balancer
-+		}
-+		ruleList = append(ruleList, entry)
- 	}
+@@ -202,6 +203,39 @@ func (r *Router) ListRule() []routing.Route {
  	return ruleList
  }
  
-+func (r *Route) EdgePilotBalancer() (selectors []string, fallback, override string, leastLoad, present bool) {
-+	b := r.balancer
-+	if b == nil {
-+		return nil, "", "", false, false
++type EdgePilotRule struct {
++	OutboundTag string
++	RuleTag     string
++	Balancer    *EdgePilotBalancer
++}
++
++type EdgePilotBalancer struct {
++	Selectors   []string
++	FallbackTag string
++	OverrideTag string
++	LeastLoad   bool
++}
++
++// EdgePilotListRules reads the balancers bound to a single active rules snapshot.
++func (r *Router) EdgePilotListRules() ([]EdgePilotRule, error) {
++	if r.script != nil {
++		return nil, errors.New("EdgePilot readback requires rule-based routing")
 +	}
-+	_, leastLoad = b.strategy.(*LeastLoadStrategy)
-+	return slices.Clone(b.selectors), b.fallbackTag, b.override.Get(), leastLoad, true
++	rules := *r.rules.Load()
++	out := make([]EdgePilotRule, len(rules))
++	for i, rule := range rules {
++		out[i] = EdgePilotRule{OutboundTag: rule.Tag, RuleTag: rule.RuleTag}
++		if b := rule.Balancer; b != nil {
++			_, leastLoad := b.strategy.(*LeastLoadStrategy)
++			out[i].Balancer = &EdgePilotBalancer{
++				Selectors: slices.Clone(b.selectors), FallbackTag: b.fallbackTag,
++				OverrideTag: b.override.Get(), LeastLoad: leastLoad,
++			}
++		}
++	}
++	return out, nil
 +}
 +
  func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
  	// SkipDNSResolve is set from DNS module.
  	// the DOH remote server maybe a domain name,
+diff --git a/core/core.go b/core/core.go
+index 805cc8c..23fca19 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -68,5 +68,6 @@ func VersionStatement() []string {
+ 	return []string{
+ 		serial.Concat("Xray ", Version(), " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+ 		intro,
++		"EdgePilot readback v1",
+ 	}
+ }
