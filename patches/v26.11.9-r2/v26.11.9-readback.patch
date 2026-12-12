@@ -1,0 +1,1347 @@
+diff --git a/app/observatory/burst/burstobserver.go b/app/observatory/burst/burstobserver.go
+index fbcbfdc..7cab93b 100644
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -3,6 +3,7 @@ package burst
+ import (
+ 	"context"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/app/observatory"
+ 	"github.com/xtls/xray-core/common"
+@@ -28,34 +29,50 @@ type Observer struct {
+ }
+ 
+ func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+-	return &observatory.ObservationResult{Status: o.createResult()}, nil
++	return &observatory.ObservationResult{Status: o.createResult(false)}, nil
++}
++
++func (o *Observer) EdgePilotBurstObservation() *observatory.ObservationResult {
++	return &observatory.ObservationResult{Status: o.createResult(true)}
+ }
+ 
+ func (o *Observer) Check(tag []string) {
+ 	o.hp.Check(tag)
+ }
+ 
+-func (o *Observer) createResult() []*observatory.OutboundStatus {
++func (o *Observer) createResult(readback bool) []*observatory.OutboundStatus {
+ 	var result []*observatory.OutboundStatus
+ 	o.hp.access.Lock()
+ 	defer o.hp.access.Unlock()
++	now := time.Now()
+ 	for name, value := range o.hp.Results {
++		stats := value.getStatisticsAt(now)
+ 		status := observatory.OutboundStatus{
+-			Alive:           value.getStatistics().All != value.getStatistics().Fail,
+-			Delay:           value.getStatistics().Average.Milliseconds(),
+-			LastErrorReason: "",
+-			OutboundTag:     name,
+-			LastSeenTime:    0,
+-			LastTryTime:     0,
++			Alive:       stats.All != stats.Fail,
++			Delay:       stats.Average.Milliseconds(),
++			OutboundTag: name,
+ 			HealthPing: &observatory.HealthPingMeasurementResult{
+-				All:       int64(value.getStatistics().All),
+-				Fail:      int64(value.getStatistics().Fail),
+-				Deviation: int64(value.getStatistics().Deviation),
+-				Average:   int64(value.getStatistics().Average),
+-				Max:       int64(value.getStatistics().Max),
+-				Min:       int64(value.getStatistics().Min),
++				All:       int64(stats.All),
++				Fail:      int64(stats.Fail),
++				Deviation: int64(stats.Deviation),
++				Average:   int64(stats.Average),
++				Max:       int64(stats.Max),
++				Min:       int64(stats.Min),
+ 			},
+ 		}
++		if readback {
++			for _, sample := range value.rtts {
++				if value.retained(sample, now) {
++					rtt := int64(sample.value)
++					if sample.target == 0 {
++						rtt = 0
++					}
++					status.HealthPing.EdgepilotSamples = append(status.HealthPing.EdgepilotSamples, &observatory.EdgePilotBurstSample{
++						Round: sample.round, CompletedUnixNano: sample.time.UnixNano(), Target: sample.target, RttNano: rtt,
++					})
++				}
++			}
++		}
+ 		result = append(result, &status)
+ 	}
+ 	return result
+diff --git a/app/observatory/burst/edgepilot_readback_test.go b/app/observatory/burst/edgepilot_readback_test.go
+new file mode 100644
+index 0000000..b4d9341
+--- /dev/null
++++ b/app/observatory/burst/edgepilot_readback_test.go
+@@ -0,0 +1,32 @@
++package burst
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/app/observatory"
++)
++
++func TestEdgePilotReadsOnlyRetainedBurstSamples(t *testing.T) {
++	h := NewHealthPing(t.Context(), nil, &HealthPingConfig{SamplingCount: 3})
++	round, finish := h.beginRound([]string{"node"})
++	defer h.finishRound(finish)
++	h.recordResult(round, "node", pingRTT{time: time.Now().Add(-time.Hour), value: time.Millisecond, target: 1})
++	h.recordResult(round, "node", pingRTT{time: time.Now(), value: time.Millisecond, target: 2})
++	h.recordResult(round, "node", pingRTT{time: time.Now(), value: rttFailed})
++	o := &Observer{hp: h}
++	ordinary, err := o.GetObservation(context.Background())
++	if err != nil || len(ordinary.(*observatory.ObservationResult).Status[0].HealthPing.EdgepilotSamples) != 0 {
++		t.Fatal("legacy observation should omit sample readback")
++	}
++	status := o.EdgePilotBurstObservation().Status[0].HealthPing
++	if status.All != 2 || status.Fail != 1 || len(status.EdgepilotSamples) != 2 {
++		t.Fatalf("unexpected sample window %v", status)
++	}
++	pass, fail := status.EdgepilotSamples[0], status.EdgepilotSamples[1]
++	if pass.Round != 1 || pass.Target != 2 || pass.RttNano != int64(time.Millisecond) || pass.CompletedUnixNano <= 0 ||
++		fail.Round != 1 || fail.Target != 0 || fail.RttNano != 0 || fail.CompletedUnixNano < pass.CompletedUnixNano {
++		t.Fatalf("unexpected samples %v", status.EdgepilotSamples)
++	}
++}
+diff --git a/app/observatory/burst/fallback.go b/app/observatory/burst/fallback.go
+index fa3fe87..df334d5 100644
+--- a/app/observatory/burst/fallback.go
++++ b/app/observatory/burst/fallback.go
+@@ -10,35 +10,42 @@ type targetMeasure func(context.Context, string, bool) (time.Duration, error)
+ // The normal path costs one request. After a failed primary, start both
+ // fallbacks concurrently, recording only one RTT/failure per sample. The
+ // caller supplies the same tagged outbound for every request.
+-func measureWithFallbacks(ctx context.Context, primary string, fallbacks []string, measure targetMeasure) (time.Duration, error) {
++func measureWithFallbacks(ctx context.Context, primary string, fallbacks []string, measure targetMeasure) (time.Duration, uint32, error) {
+ 	rtt, primaryErr := measure(ctx, primary, len(fallbacks) != 0)
+-	if primaryErr == nil || len(fallbacks) == 0 {
+-		return rtt, primaryErr
++	if primaryErr == nil {
++		return rtt, 1, nil
++	}
++	if len(fallbacks) == 0 {
++		return rtt, 0, primaryErr
+ 	}
+ 	if err := ctx.Err(); err != nil {
+-		return rttFailed, err
++		return rttFailed, 0, err
+ 	}
+ 	probes, cancel := context.WithCancel(ctx)
+ 	defer cancel()
+-	results := make(chan time.Duration, len(fallbacks))
+-	for _, target := range fallbacks {
++	type result struct {
++		delay  time.Duration
++		target uint32
++	}
++	results := make(chan result, len(fallbacks))
++	for i, target := range fallbacks {
+ 		go func() {
+ 			delay, err := measure(probes, target, true)
+ 			if err != nil {
+ 				delay = rttFailed
+ 			}
+-			results <- delay
++			results <- result{delay: delay, target: uint32(i + 2)}
+ 		}()
+ 	}
+ 	for range fallbacks {
+ 		select {
+ 		case <-ctx.Done():
+-			return rttFailed, ctx.Err()
+-		case delay := <-results:
+-			if delay > 0 && delay != rttFailed {
+-				return delay, nil
++			return rttFailed, 0, ctx.Err()
++		case r := <-results:
++			if r.delay > 0 && r.delay != rttFailed {
++				return r.delay, r.target, nil
+ 			}
+ 		}
+ 	}
+-	return rttFailed, primaryErr
++	return rttFailed, 0, primaryErr
+ }
+diff --git a/app/observatory/burst/fallback_test.go b/app/observatory/burst/fallback_test.go
+index 1f14ee7..b6b9997 100644
+--- a/app/observatory/burst/fallback_test.go
++++ b/app/observatory/burst/fallback_test.go
+@@ -31,7 +31,7 @@ func TestMeasureWithFallbacks(t *testing.T) {
+ 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+ 			defer cancel()
+ 			var calls atomic.Int32
+-			got, err := measureWithFallbacks(ctx, "primary", []string{"first", "second"}, func(ctx context.Context, target string, strict bool) (time.Duration, error) {
++			got, index, err := measureWithFallbacks(ctx, "primary", []string{"first", "second"}, func(ctx context.Context, target string, strict bool) (time.Duration, error) {
+ 				switch target {
+ 				case "primary":
+ 					if tt.primary {
+@@ -51,6 +51,15 @@ func TestMeasureWithFallbacks(t *testing.T) {
+ 			if (calls.Load() > 0) != tt.wantCalls {
+ 				t.Fatalf("fallback requests: %v", calls.Load())
+ 			}
++			wantIndex := uint32(0)
++			if tt.primary {
++				wantIndex = 1
++			} else if tt.backup {
++				wantIndex = 3
++			}
++			if index != wantIndex {
++				t.Fatalf("probe target index = %d, want %d", index, wantIndex)
++			}
+ 		})
+ 	}
+ }
+@@ -78,7 +87,7 @@ func TestFallbackSuccessCancelsOtherTarget(t *testing.T) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+ 	defer cancel()
+ 	started, stopped := make(chan struct{}), make(chan struct{})
+-	got, err := measureWithFallbacks(ctx, "primary", []string{"slow", "fast"}, func(ctx context.Context, target string, _ bool) (time.Duration, error) {
++	got, index, err := measureWithFallbacks(ctx, "primary", []string{"slow", "fast"}, func(ctx context.Context, target string, _ bool) (time.Duration, error) {
+ 		switch target {
+ 		case "slow":
+ 			close(started)
+@@ -92,7 +101,7 @@ func TestFallbackSuccessCancelsOtherTarget(t *testing.T) {
+ 			return rttFailed, errors.New("primary failed")
+ 		}
+ 	})
+-	if err != nil || got != time.Millisecond {
++	if err != nil || got != time.Millisecond || index != 3 {
+ 		t.Fatalf("fast fallback did not recover sample: %v %v", got, err)
+ 	}
+ 	select {
+@@ -150,7 +159,7 @@ func TestFallbacksUseSameTaggedOutbound(t *testing.T) {
+ 	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+ 	defer cancel()
+-	if _, err := measureWithFallbacks(ctx, server.URL+"/primary", []string{server.URL + "/backup"}, measure); err != nil {
++	if _, _, err := measureWithFallbacks(ctx, server.URL+"/primary", []string{server.URL + "/backup"}, measure); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	for i := 0; i < 2; i++ {
+diff --git a/app/observatory/burst/healthping.go b/app/observatory/burst/healthping.go
+index bd6e569..ee5e68d 100644
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -28,6 +28,7 @@ type HealthPing struct {
+ 	ctx           context.Context
+ 	cancelCtx     context.CancelFunc
+ 	cancelPending *context.CancelFunc // protected by access
++	round         uint64
+ 	dispatcher    routing.Dispatcher
+ 	access        sync.Mutex
+ 	ticker        *time.Ticker
+@@ -126,13 +127,16 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
+ 	}()
+ }
+ 
++type roundKey struct{}
++
+ func (h *HealthPing) beginRound(tags []string) (context.Context, *context.CancelFunc) {
+ 	h.access.Lock()
+ 	defer h.access.Unlock()
+ 	if old := h.cancelPending; old != nil {
+ 		(*old)()
+ 	}
+-	ctx, cancel := context.WithCancel(h.ctx)
++	h.round++
++	ctx, cancel := context.WithCancel(context.WithValue(h.ctx, roundKey{}, h.round))
+ 	h.cancelPending = &cancel
+ 	if ctx.Err() == nil {
+ 		h.cleanup(tags)
+@@ -174,6 +178,8 @@ func (h *HealthPing) Check(tags []string) error {
+ type rtt struct {
+ 	handler string
+ 	value   time.Duration
++	target  uint32
++	at      time.Time
+ }
+ 
+ // doCheck performs the 'rounds' amount checks in given 'duration'. You should make
+@@ -197,7 +203,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 			}
+ 			timers = append(timers, time.AfterFunc(delay, func() {
+ 				errors.LogDebug(h.ctx, "checking ", handler)
+-				delay, err := measureWithFallbacks(ctx, h.Settings.Destination, h.Settings.FallbackDestinations,
++				delay, target, err := measureWithFallbacks(ctx, h.Settings.Destination, h.Settings.FallbackDestinations,
+ 					func(ctx context.Context, target string, strict bool) (time.Duration, error) {
+ 						ping := pingClient{destination: target, httpClient: client}
+ 						return ping.measureDelay(ctx, h.Settings.HttpMethod, strict)
+@@ -207,10 +213,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 					return
+ 				}
+ 				if err == nil {
+-					ch <- &rtt{
+-						handler: handler,
+-						value:   delay,
+-					}
++					ch <- &rtt{handler: handler, value: delay, target: target, at: time.Now()}
+ 					return
+ 				}
+ 				if !h.checkConnectivity(ctx) {
+@@ -227,10 +230,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 					handler,
+ 					err,
+ 				))
+-				ch <- &rtt{
+-					handler: handler,
+-					value:   rttFailed,
+-				}
++				ch <- &rtt{handler: handler, value: rttFailed, at: time.Now()}
+ 			}))
+ 		}
+ 	}
+@@ -239,7 +239,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 		case rtt := <-ch:
+ 			if rtt.value > 0 {
+ 				// should not put results when network is down
+-				h.putResult(ctx, rtt.handler, rtt.value)
++				h.recordResult(ctx, rtt.handler, pingRTT{time: rtt.at, value: rtt.value, target: rtt.target})
+ 			}
+ 		case <-ctx.Done():
+ 			for _, timer := range timers {
+@@ -270,6 +270,14 @@ func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
+ }
+ 
+ func (h *HealthPing) putResult(ctx context.Context, tag string, rtt time.Duration) {
++	target := uint32(1)
++	if rtt == rttFailed {
++		target = 0
++	}
++	h.recordResult(ctx, tag, pingRTT{time: time.Now(), value: rtt, target: target})
++}
++
++func (h *HealthPing) recordResult(ctx context.Context, tag string, sample pingRTT) {
+ 	h.access.Lock()
+ 	defer h.access.Unlock()
+ 	if ctx.Err() != nil {
+@@ -288,7 +296,8 @@ func (h *HealthPing) putResult(ctx context.Context, tag string, rtt time.Duratio
+ 		r = NewHealthPingResult(h.Settings.SamplingCount, validity)
+ 		h.Results[tag] = r
+ 	}
+-	r.Put(rtt)
++	sample.round, _ = ctx.Value(roundKey{}).(uint64)
++	r.put(sample)
+ }
+ 
+ // Cleanup removes results of removed handlers,
+diff --git a/app/observatory/burst/healthping_result.go b/app/observatory/burst/healthping_result.go
+index 6ba5720..88faf46 100644
+--- a/app/observatory/burst/healthping_result.go
++++ b/app/observatory/burst/healthping_result.go
+@@ -27,8 +27,10 @@ type HealthPingRTTS struct {
+ }
+ 
+ type pingRTT struct {
+-	time  time.Time
+-	value time.Duration
++	time   time.Time
++	value  time.Duration
++	round  uint64
++	target uint32
+ }
+ 
+ // NewHealthPingResult returns a *HealthPingResult with specified capacity
+@@ -56,6 +58,14 @@ func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
+ 
+ // Put puts a new rtt to the HealthPingResult
+ func (h *HealthPingRTTS) Put(d time.Duration) {
++	target := uint32(1)
++	if d == rttFailed {
++		target = 0
++	}
++	h.put(pingRTT{time: time.Now(), value: d, target: target})
++}
++
++func (h *HealthPingRTTS) put(sample pingRTT) {
+ 	if h.rtts == nil {
+ 		h.rtts = make([]*pingRTT, h.cap)
+ 		for i := 0; i < h.cap; i++ {
+@@ -64,9 +74,7 @@ func (h *HealthPingRTTS) Put(d time.Duration) {
+ 		h.idx = -1
+ 	}
+ 	h.idx = h.calcIndex(1)
+-	now := time.Now()
+-	h.rtts[h.idx].time = now
+-	h.rtts[h.idx].value = d
++	*h.rtts[h.idx] = sample
+ }
+ 
+ func (h *HealthPingRTTS) calcIndex(step int) int {
+@@ -79,6 +87,10 @@ func (h *HealthPingRTTS) calcIndex(step int) int {
+ }
+ 
+ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
++	return h.getStatisticsAt(time.Now())
++}
++
++func (h *HealthPingRTTS) getStatisticsAt(now time.Time) *HealthPingStats {
+ 	stats := &HealthPingStats{}
+ 	stats.Fail = 0
+ 	stats.Max = 0
+@@ -88,7 +100,7 @@ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
+ 	validRTTs := make([]time.Duration, 0)
+ 	for _, rtt := range h.rtts {
+ 		switch {
+-		case rtt.value == rttUntested || time.Since(rtt.time) > h.validity:
++		case !h.retained(rtt, now):
+ 			continue
+ 		case rtt.value == rttFailed:
+ 			stats.Fail++
+@@ -127,6 +139,10 @@ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
+ 	return stats
+ }
+ 
++func (h *HealthPingRTTS) retained(sample *pingRTT, now time.Time) bool {
++	return sample.value != rttUntested && now.Sub(sample.time) <= h.validity
++}
++
+ func (h *HealthPingRTTS) findOutdated(now time.Time) int {
+ 	for i := h.cap - 1; i < 2*h.cap; i++ {
+ 		// from oldest to latest
+diff --git a/app/observatory/command/command.go b/app/observatory/command/command.go
+index f9bb58e..e5a452b 100644
+--- a/app/observatory/command/command.go
++++ b/app/observatory/command/command.go
+@@ -18,6 +18,13 @@ type service struct {
+ }
+ 
+ func (s *service) GetOutboundStatus(ctx context.Context, request *GetOutboundStatusRequest) (*GetOutboundStatusResponse, error) {
++	if request.GetEdgepilotReadback() {
++		if reader, ok := s.observatory.(interface {
++			EdgePilotBurstObservation() *observatory.ObservationResult
++		}); ok {
++			return &GetOutboundStatusResponse{Status: reader.EdgePilotBurstObservation(), EdgepilotReadback: true}, nil
++		}
++	}
+ 	resp, err := s.observatory.GetObservation(ctx)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/app/observatory/command/command.pb.go b/app/observatory/command/command.pb.go
+index fd995eb..2b83ee2 100644
+--- a/app/observatory/command/command.pb.go
++++ b/app/observatory/command/command.pb.go
+@@ -23,9 +23,10 @@ const (
+ )
+ 
+ type GetOutboundStatusRequest struct {
+-	state         protoimpl.MessageState `protogen:"open.v1"`
+-	unknownFields protoimpl.UnknownFields
+-	sizeCache     protoimpl.SizeCache
++	state             protoimpl.MessageState `protogen:"open.v1"`
++	EdgepilotReadback bool                   `protobuf:"varint,1,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
++	unknownFields     protoimpl.UnknownFields
++	sizeCache         protoimpl.SizeCache
+ }
+ 
+ func (x *GetOutboundStatusRequest) Reset() {
+@@ -58,11 +59,19 @@ func (*GetOutboundStatusRequest) Descriptor() ([]byte, []int) {
+ 	return file_app_observatory_command_command_proto_rawDescGZIP(), []int{0}
+ }
+ 
++func (x *GetOutboundStatusRequest) GetEdgepilotReadback() bool {
++	if x != nil {
++		return x.EdgepilotReadback
++	}
++	return false
++}
++
+ type GetOutboundStatusResponse struct {
+-	state         protoimpl.MessageState         `protogen:"open.v1"`
+-	Status        *observatory.ObservationResult `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+-	unknownFields protoimpl.UnknownFields
+-	sizeCache     protoimpl.SizeCache
++	state             protoimpl.MessageState         `protogen:"open.v1"`
++	Status            *observatory.ObservationResult `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
++	EdgepilotReadback bool                           `protobuf:"varint,2,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
++	unknownFields     protoimpl.UnknownFields
++	sizeCache         protoimpl.SizeCache
+ }
+ 
+ func (x *GetOutboundStatusResponse) Reset() {
+@@ -102,6 +111,13 @@ func (x *GetOutboundStatusResponse) GetStatus() *observatory.ObservationResult {
+ 	return nil
+ }
+ 
++func (x *GetOutboundStatusResponse) GetEdgepilotReadback() bool {
++	if x != nil {
++		return x.EdgepilotReadback
++	}
++	return false
++}
++
+ type Config struct {
+ 	state         protoimpl.MessageState `protogen:"open.v1"`
+ 	unknownFields protoimpl.UnknownFields
+@@ -142,10 +158,12 @@ var File_app_observatory_command_command_proto protoreflect.FileDescriptor
+ 
+ const file_app_observatory_command_command_proto_rawDesc = "" +
+ 	"\n" +
+-	"%app/observatory/command/command.proto\x12!xray.core.app.observatory.command\x1a\x1capp/observatory/config.proto\"\x1a\n" +
+-	"\x18GetOutboundStatusRequest\"a\n" +
++	"%app/observatory/command/command.proto\x12!xray.core.app.observatory.command\x1a\x1capp/observatory/config.proto\"I\n" +
++	"\x18GetOutboundStatusRequest\x12-\n" +
++	"\x12edgepilot_readback\x18\x01 \x01(\bR\x11edgepilotReadback\"\x90\x01\n" +
+ 	"\x19GetOutboundStatusResponse\x12D\n" +
+-	"\x06status\x18\x01 \x01(\v2,.xray.core.app.observatory.ObservationResultR\x06status\"\b\n" +
++	"\x06status\x18\x01 \x01(\v2,.xray.core.app.observatory.ObservationResultR\x06status\x12-\n" +
++	"\x12edgepilot_readback\x18\x02 \x01(\bR\x11edgepilotReadback\"\b\n" +
+ 	"\x06Config2\xa7\x01\n" +
+ 	"\x12ObservatoryService\x12\x90\x01\n" +
+ 	"\x11GetOutboundStatus\x12;.xray.core.app.observatory.command.GetOutboundStatusRequest\x1a<.xray.core.app.observatory.command.GetOutboundStatusResponse\"\x00B\x80\x01\n" +
+diff --git a/app/observatory/command/command.proto b/app/observatory/command/command.proto
+index 4948809..156318f 100644
+--- a/app/observatory/command/command.proto
++++ b/app/observatory/command/command.proto
+@@ -9,10 +9,12 @@ option java_multiple_files = true;
+ import "app/observatory/config.proto";
+ 
+ message GetOutboundStatusRequest {
++  bool edgepilot_readback = 1;
+ }
+ 
+ message GetOutboundStatusResponse {
+   xray.core.app.observatory.ObservationResult status = 1;
++  bool edgepilot_readback = 2;
+ }
+ 
+ service ObservatoryService {
+diff --git a/app/observatory/config.pb.go b/app/observatory/config.pb.go
+index 6fbfd1b..e8e148d 100644
+--- a/app/observatory/config.pb.go
++++ b/app/observatory/config.pb.go
+@@ -66,15 +66,16 @@ func (x *ObservationResult) GetStatus() []*OutboundStatus {
+ }
+ 
+ type HealthPingMeasurementResult struct {
+-	state         protoimpl.MessageState `protogen:"open.v1"`
+-	All           int64                  `protobuf:"varint,1,opt,name=all,proto3" json:"all,omitempty"`
+-	Fail          int64                  `protobuf:"varint,2,opt,name=fail,proto3" json:"fail,omitempty"`
+-	Deviation     int64                  `protobuf:"varint,3,opt,name=deviation,proto3" json:"deviation,omitempty"`
+-	Average       int64                  `protobuf:"varint,4,opt,name=average,proto3" json:"average,omitempty"`
+-	Max           int64                  `protobuf:"varint,5,opt,name=max,proto3" json:"max,omitempty"`
+-	Min           int64                  `protobuf:"varint,6,opt,name=min,proto3" json:"min,omitempty"`
+-	unknownFields protoimpl.UnknownFields
+-	sizeCache     protoimpl.SizeCache
++	state            protoimpl.MessageState  `protogen:"open.v1"`
++	All              int64                   `protobuf:"varint,1,opt,name=all,proto3" json:"all,omitempty"`
++	Fail             int64                   `protobuf:"varint,2,opt,name=fail,proto3" json:"fail,omitempty"`
++	Deviation        int64                   `protobuf:"varint,3,opt,name=deviation,proto3" json:"deviation,omitempty"`
++	Average          int64                   `protobuf:"varint,4,opt,name=average,proto3" json:"average,omitempty"`
++	Max              int64                   `protobuf:"varint,5,opt,name=max,proto3" json:"max,omitempty"`
++	Min              int64                   `protobuf:"varint,6,opt,name=min,proto3" json:"min,omitempty"`
++	EdgepilotSamples []*EdgePilotBurstSample `protobuf:"bytes,7,rep,name=edgepilot_samples,json=edgepilotSamples,proto3" json:"edgepilot_samples,omitempty"`
++	unknownFields    protoimpl.UnknownFields
++	sizeCache        protoimpl.SizeCache
+ }
+ 
+ func (x *HealthPingMeasurementResult) Reset() {
+@@ -149,6 +150,83 @@ func (x *HealthPingMeasurementResult) GetMin() int64 {
+ 	return 0
+ }
+ 
++func (x *HealthPingMeasurementResult) GetEdgepilotSamples() []*EdgePilotBurstSample {
++	if x != nil {
++		return x.EdgepilotSamples
++	}
++	return nil
++}
++
++// Samples currently retained by Burst. A zero target means all targets failed.
++// Target 1 is the primary, and targets 2+ are the configured backups in order.
++type EdgePilotBurstSample struct {
++	state             protoimpl.MessageState `protogen:"open.v1"`
++	Round             uint64                 `protobuf:"varint,1,opt,name=round,proto3" json:"round,omitempty"`
++	CompletedUnixNano int64                  `protobuf:"varint,2,opt,name=completed_unix_nano,json=completedUnixNano,proto3" json:"completed_unix_nano,omitempty"`
++	Target            uint32                 `protobuf:"varint,3,opt,name=target,proto3" json:"target,omitempty"`
++	RttNano           int64                  `protobuf:"varint,4,opt,name=rtt_nano,json=rttNano,proto3" json:"rtt_nano,omitempty"`
++	unknownFields     protoimpl.UnknownFields
++	sizeCache         protoimpl.SizeCache
++}
++
++func (x *EdgePilotBurstSample) Reset() {
++	*x = EdgePilotBurstSample{}
++	mi := &file_app_observatory_config_proto_msgTypes[2]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *EdgePilotBurstSample) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*EdgePilotBurstSample) ProtoMessage() {}
++
++func (x *EdgePilotBurstSample) ProtoReflect() protoreflect.Message {
++	mi := &file_app_observatory_config_proto_msgTypes[2]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use EdgePilotBurstSample.ProtoReflect.Descriptor instead.
++func (*EdgePilotBurstSample) Descriptor() ([]byte, []int) {
++	return file_app_observatory_config_proto_rawDescGZIP(), []int{2}
++}
++
++func (x *EdgePilotBurstSample) GetRound() uint64 {
++	if x != nil {
++		return x.Round
++	}
++	return 0
++}
++
++func (x *EdgePilotBurstSample) GetCompletedUnixNano() int64 {
++	if x != nil {
++		return x.CompletedUnixNano
++	}
++	return 0
++}
++
++func (x *EdgePilotBurstSample) GetTarget() uint32 {
++	if x != nil {
++		return x.Target
++	}
++	return 0
++}
++
++func (x *EdgePilotBurstSample) GetRttNano() int64 {
++	if x != nil {
++		return x.RttNano
++	}
++	return 0
++}
++
+ type OutboundStatus struct {
+ 	state protoimpl.MessageState `protogen:"open.v1"`
+ 	// @Document Whether this outbound is usable
+@@ -177,7 +255,7 @@ type OutboundStatus struct {
+ 
+ func (x *OutboundStatus) Reset() {
+ 	*x = OutboundStatus{}
+-	mi := &file_app_observatory_config_proto_msgTypes[2]
++	mi := &file_app_observatory_config_proto_msgTypes[3]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -189,7 +267,7 @@ func (x *OutboundStatus) String() string {
+ func (*OutboundStatus) ProtoMessage() {}
+ 
+ func (x *OutboundStatus) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_observatory_config_proto_msgTypes[2]
++	mi := &file_app_observatory_config_proto_msgTypes[3]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -202,7 +280,7 @@ func (x *OutboundStatus) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use OutboundStatus.ProtoReflect.Descriptor instead.
+ func (*OutboundStatus) Descriptor() ([]byte, []int) {
+-	return file_app_observatory_config_proto_rawDescGZIP(), []int{2}
++	return file_app_observatory_config_proto_rawDescGZIP(), []int{3}
+ }
+ 
+ func (x *OutboundStatus) GetAlive() bool {
+@@ -272,7 +350,7 @@ type ProbeResult struct {
+ 
+ func (x *ProbeResult) Reset() {
+ 	*x = ProbeResult{}
+-	mi := &file_app_observatory_config_proto_msgTypes[3]
++	mi := &file_app_observatory_config_proto_msgTypes[4]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -284,7 +362,7 @@ func (x *ProbeResult) String() string {
+ func (*ProbeResult) ProtoMessage() {}
+ 
+ func (x *ProbeResult) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_observatory_config_proto_msgTypes[3]
++	mi := &file_app_observatory_config_proto_msgTypes[4]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -297,7 +375,7 @@ func (x *ProbeResult) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use ProbeResult.ProtoReflect.Descriptor instead.
+ func (*ProbeResult) Descriptor() ([]byte, []int) {
+-	return file_app_observatory_config_proto_rawDescGZIP(), []int{3}
++	return file_app_observatory_config_proto_rawDescGZIP(), []int{4}
+ }
+ 
+ func (x *ProbeResult) GetAlive() bool {
+@@ -332,7 +410,7 @@ type Intensity struct {
+ 
+ func (x *Intensity) Reset() {
+ 	*x = Intensity{}
+-	mi := &file_app_observatory_config_proto_msgTypes[4]
++	mi := &file_app_observatory_config_proto_msgTypes[5]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -344,7 +422,7 @@ func (x *Intensity) String() string {
+ func (*Intensity) ProtoMessage() {}
+ 
+ func (x *Intensity) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_observatory_config_proto_msgTypes[4]
++	mi := &file_app_observatory_config_proto_msgTypes[5]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -357,7 +435,7 @@ func (x *Intensity) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Intensity.ProtoReflect.Descriptor instead.
+ func (*Intensity) Descriptor() ([]byte, []int) {
+-	return file_app_observatory_config_proto_rawDescGZIP(), []int{4}
++	return file_app_observatory_config_proto_rawDescGZIP(), []int{5}
+ }
+ 
+ func (x *Intensity) GetProbeInterval() uint32 {
+@@ -380,7 +458,7 @@ type Config struct {
+ 
+ func (x *Config) Reset() {
+ 	*x = Config{}
+-	mi := &file_app_observatory_config_proto_msgTypes[5]
++	mi := &file_app_observatory_config_proto_msgTypes[6]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -392,7 +470,7 @@ func (x *Config) String() string {
+ func (*Config) ProtoMessage() {}
+ 
+ func (x *Config) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_observatory_config_proto_msgTypes[5]
++	mi := &file_app_observatory_config_proto_msgTypes[6]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -405,7 +483,7 @@ func (x *Config) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Config.ProtoReflect.Descriptor instead.
+ func (*Config) Descriptor() ([]byte, []int) {
+-	return file_app_observatory_config_proto_rawDescGZIP(), []int{5}
++	return file_app_observatory_config_proto_rawDescGZIP(), []int{6}
+ }
+ 
+ func (x *Config) GetSubjectSelector() []string {
+@@ -442,14 +520,20 @@ const file_app_observatory_config_proto_rawDesc = "" +
+ 	"\n" +
+ 	"\x1capp/observatory/config.proto\x12\x19xray.core.app.observatory\"V\n" +
+ 	"\x11ObservationResult\x12A\n" +
+-	"\x06status\x18\x01 \x03(\v2).xray.core.app.observatory.OutboundStatusR\x06status\"\x9f\x01\n" +
++	"\x06status\x18\x01 \x03(\v2).xray.core.app.observatory.OutboundStatusR\x06status\"\xfd\x01\n" +
+ 	"\x1bHealthPingMeasurementResult\x12\x10\n" +
+ 	"\x03all\x18\x01 \x01(\x03R\x03all\x12\x12\n" +
+ 	"\x04fail\x18\x02 \x01(\x03R\x04fail\x12\x1c\n" +
+ 	"\tdeviation\x18\x03 \x01(\x03R\tdeviation\x12\x18\n" +
+ 	"\aaverage\x18\x04 \x01(\x03R\aaverage\x12\x10\n" +
+ 	"\x03max\x18\x05 \x01(\x03R\x03max\x12\x10\n" +
+-	"\x03min\x18\x06 \x01(\x03R\x03min\"\xae\x02\n" +
++	"\x03min\x18\x06 \x01(\x03R\x03min\x12\\\n" +
++	"\x11edgepilot_samples\x18\a \x03(\v2/.xray.core.app.observatory.EdgePilotBurstSampleR\x10edgepilotSamples\"\x8f\x01\n" +
++	"\x14EdgePilotBurstSample\x12\x14\n" +
++	"\x05round\x18\x01 \x01(\x04R\x05round\x12.\n" +
++	"\x13completed_unix_nano\x18\x02 \x01(\x03R\x11completedUnixNano\x12\x16\n" +
++	"\x06target\x18\x03 \x01(\rR\x06target\x12\x19\n" +
++	"\brtt_nano\x18\x04 \x01(\x03R\arttNano\"\xae\x02\n" +
+ 	"\x0eOutboundStatus\x12\x14\n" +
+ 	"\x05alive\x18\x01 \x01(\bR\x05alive\x12\x14\n" +
+ 	"\x05delay\x18\x02 \x01(\x03R\x05delay\x12*\n" +
+@@ -484,23 +568,25 @@ func file_app_observatory_config_proto_rawDescGZIP() []byte {
+ 	return file_app_observatory_config_proto_rawDescData
+ }
+ 
+-var file_app_observatory_config_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
++var file_app_observatory_config_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+ var file_app_observatory_config_proto_goTypes = []any{
+ 	(*ObservationResult)(nil),           // 0: xray.core.app.observatory.ObservationResult
+ 	(*HealthPingMeasurementResult)(nil), // 1: xray.core.app.observatory.HealthPingMeasurementResult
+-	(*OutboundStatus)(nil),              // 2: xray.core.app.observatory.OutboundStatus
+-	(*ProbeResult)(nil),                 // 3: xray.core.app.observatory.ProbeResult
+-	(*Intensity)(nil),                   // 4: xray.core.app.observatory.Intensity
+-	(*Config)(nil),                      // 5: xray.core.app.observatory.Config
++	(*EdgePilotBurstSample)(nil),        // 2: xray.core.app.observatory.EdgePilotBurstSample
++	(*OutboundStatus)(nil),              // 3: xray.core.app.observatory.OutboundStatus
++	(*ProbeResult)(nil),                 // 4: xray.core.app.observatory.ProbeResult
++	(*Intensity)(nil),                   // 5: xray.core.app.observatory.Intensity
++	(*Config)(nil),                      // 6: xray.core.app.observatory.Config
+ }
+ var file_app_observatory_config_proto_depIdxs = []int32{
+-	2, // 0: xray.core.app.observatory.ObservationResult.status:type_name -> xray.core.app.observatory.OutboundStatus
+-	1, // 1: xray.core.app.observatory.OutboundStatus.health_ping:type_name -> xray.core.app.observatory.HealthPingMeasurementResult
+-	2, // [2:2] is the sub-list for method output_type
+-	2, // [2:2] is the sub-list for method input_type
+-	2, // [2:2] is the sub-list for extension type_name
+-	2, // [2:2] is the sub-list for extension extendee
+-	0, // [0:2] is the sub-list for field type_name
++	3, // 0: xray.core.app.observatory.ObservationResult.status:type_name -> xray.core.app.observatory.OutboundStatus
++	2, // 1: xray.core.app.observatory.HealthPingMeasurementResult.edgepilot_samples:type_name -> xray.core.app.observatory.EdgePilotBurstSample
++	1, // 2: xray.core.app.observatory.OutboundStatus.health_ping:type_name -> xray.core.app.observatory.HealthPingMeasurementResult
++	3, // [3:3] is the sub-list for method output_type
++	3, // [3:3] is the sub-list for method input_type
++	3, // [3:3] is the sub-list for extension type_name
++	3, // [3:3] is the sub-list for extension extendee
++	0, // [0:3] is the sub-list for field type_name
+ }
+ 
+ func init() { file_app_observatory_config_proto_init() }
+@@ -514,7 +600,7 @@ func file_app_observatory_config_proto_init() {
+ 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
+ 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_observatory_config_proto_rawDesc), len(file_app_observatory_config_proto_rawDesc)),
+ 			NumEnums:      0,
+-			NumMessages:   6,
++			NumMessages:   7,
+ 			NumExtensions: 0,
+ 			NumServices:   0,
+ 		},
+diff --git a/app/observatory/config.proto b/app/observatory/config.proto
+index fbfabad..5f018b1 100644
+--- a/app/observatory/config.proto
++++ b/app/observatory/config.proto
+@@ -17,6 +17,16 @@ message HealthPingMeasurementResult {
+   int64 average = 4;
+   int64 max = 5;
+   int64 min = 6;
++  repeated EdgePilotBurstSample edgepilot_samples = 7;
++}
++
++// Samples currently retained by Burst. A zero target means all targets failed.
++// Target 1 is the primary, and targets 2+ are the configured backups in order.
++message EdgePilotBurstSample {
++  uint64 round = 1;
++  int64 completed_unix_nano = 2;
++  uint32 target = 3;
++  int64 rtt_nano = 4;
+ }
+ 
+ message OutboundStatus{
+diff --git a/app/router/command/command.go b/app/router/command/command.go
+index 8274d3b..9eb473b 100644
+--- a/app/router/command/command.go
++++ b/app/router/command/command.go
+@@ -68,17 +68,30 @@ func (s *routingServer) RemoveRule(ctx context.Context, request *RemoveRuleReque
+ }
+ 
+ func (s *routingServer) ListRule(ctx context.Context, request *ListRuleRequest) (*ListRuleResponse, error) {
+-	if bo, ok := s.router.(routing.Router); ok {
+-		response := &ListRuleResponse{}
+-		for _, v := range bo.ListRule() {
+-			response.Rules = append(response.Rules, &ListRuleItem{
+-				Tag:     v.GetOutboundTag(),
+-				RuleTag: v.GetRuleTag(),
+-			})
++	response := &ListRuleResponse{}
++	var rules []routing.Route
++	if request.GetEdgepilotReadback() {
++		if reader, ok := s.router.(interface{ EdgePilotListRules() []routing.Route }); ok {
++			rules = reader.EdgePilotListRules()
++			response.EdgepilotReadback = rules != nil
+ 		}
+-		return response, nil
+ 	}
+-	return nil, errors.New("unsupported router implementation")
++	if !response.EdgepilotReadback {
++		rules = s.router.ListRule()
++	}
++	for _, v := range rules {
++		item := &ListRuleItem{Tag: v.GetOutboundTag(), RuleTag: v.GetRuleTag()}
++		if reader, ok := v.(interface {
++			EdgePilotBalancer() ([]string, string, string, bool, bool)
++		}); response.EdgepilotReadback && ok {
++			selectors, fallback, override, leastLoad, present := reader.EdgePilotBalancer()
++			if present {
++				item.EdgepilotBalancer = &EdgePilotBalancer{Selectors: selectors, FallbackTag: fallback, OverrideTag: override, LeastLoad: leastLoad}
++			}
++		}
++		response.Rules = append(response.Rules, item)
++	}
++	return response, nil
+ }
+ 
+ // NewRoutingServer creates a statistics service with statistics manager.
+diff --git a/app/router/command/command.pb.go b/app/router/command/command.pb.go
+index c767ce9..f398274 100644
+--- a/app/router/command/command.pb.go
++++ b/app/router/command/command.pb.go
+@@ -796,9 +796,10 @@ func (*RemoveRuleResponse) Descriptor() ([]byte, []int) {
+ }
+ 
+ type ListRuleRequest struct {
+-	state         protoimpl.MessageState `protogen:"open.v1"`
+-	unknownFields protoimpl.UnknownFields
+-	sizeCache     protoimpl.SizeCache
++	state             protoimpl.MessageState `protogen:"open.v1"`
++	EdgepilotReadback bool                   `protobuf:"varint,1,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
++	unknownFields     protoimpl.UnknownFields
++	sizeCache         protoimpl.SizeCache
+ }
+ 
+ func (x *ListRuleRequest) Reset() {
+@@ -831,17 +832,93 @@ func (*ListRuleRequest) Descriptor() ([]byte, []int) {
+ 	return file_app_router_command_command_proto_rawDescGZIP(), []int{14}
+ }
+ 
+-type ListRuleItem struct {
++func (x *ListRuleRequest) GetEdgepilotReadback() bool {
++	if x != nil {
++		return x.EdgepilotReadback
++	}
++	return false
++}
++
++type EdgePilotBalancer struct {
+ 	state         protoimpl.MessageState `protogen:"open.v1"`
+-	Tag           string                 `protobuf:"bytes,1,opt,name=tag,proto3" json:"tag,omitempty"`
+-	RuleTag       string                 `protobuf:"bytes,2,opt,name=ruleTag,proto3" json:"ruleTag,omitempty"`
++	Selectors     []string               `protobuf:"bytes,1,rep,name=selectors,proto3" json:"selectors,omitempty"`
++	FallbackTag   string                 `protobuf:"bytes,2,opt,name=fallback_tag,json=fallbackTag,proto3" json:"fallback_tag,omitempty"`
++	OverrideTag   string                 `protobuf:"bytes,3,opt,name=override_tag,json=overrideTag,proto3" json:"override_tag,omitempty"`
++	LeastLoad     bool                   `protobuf:"varint,4,opt,name=least_load,json=leastLoad,proto3" json:"least_load,omitempty"`
+ 	unknownFields protoimpl.UnknownFields
+ 	sizeCache     protoimpl.SizeCache
+ }
+ 
++func (x *EdgePilotBalancer) Reset() {
++	*x = EdgePilotBalancer{}
++	mi := &file_app_router_command_command_proto_msgTypes[15]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *EdgePilotBalancer) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*EdgePilotBalancer) ProtoMessage() {}
++
++func (x *EdgePilotBalancer) ProtoReflect() protoreflect.Message {
++	mi := &file_app_router_command_command_proto_msgTypes[15]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use EdgePilotBalancer.ProtoReflect.Descriptor instead.
++func (*EdgePilotBalancer) Descriptor() ([]byte, []int) {
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{15}
++}
++
++func (x *EdgePilotBalancer) GetSelectors() []string {
++	if x != nil {
++		return x.Selectors
++	}
++	return nil
++}
++
++func (x *EdgePilotBalancer) GetFallbackTag() string {
++	if x != nil {
++		return x.FallbackTag
++	}
++	return ""
++}
++
++func (x *EdgePilotBalancer) GetOverrideTag() string {
++	if x != nil {
++		return x.OverrideTag
++	}
++	return ""
++}
++
++func (x *EdgePilotBalancer) GetLeastLoad() bool {
++	if x != nil {
++		return x.LeastLoad
++	}
++	return false
++}
++
++type ListRuleItem struct {
++	state             protoimpl.MessageState `protogen:"open.v1"`
++	Tag               string                 `protobuf:"bytes,1,opt,name=tag,proto3" json:"tag,omitempty"`
++	RuleTag           string                 `protobuf:"bytes,2,opt,name=ruleTag,proto3" json:"ruleTag,omitempty"`
++	EdgepilotBalancer *EdgePilotBalancer     `protobuf:"bytes,3,opt,name=edgepilot_balancer,json=edgepilotBalancer,proto3" json:"edgepilot_balancer,omitempty"`
++	unknownFields     protoimpl.UnknownFields
++	sizeCache         protoimpl.SizeCache
++}
++
+ func (x *ListRuleItem) Reset() {
+ 	*x = ListRuleItem{}
+-	mi := &file_app_router_command_command_proto_msgTypes[15]
++	mi := &file_app_router_command_command_proto_msgTypes[16]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -853,7 +930,7 @@ func (x *ListRuleItem) String() string {
+ func (*ListRuleItem) ProtoMessage() {}
+ 
+ func (x *ListRuleItem) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_router_command_command_proto_msgTypes[15]
++	mi := &file_app_router_command_command_proto_msgTypes[16]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -866,7 +943,7 @@ func (x *ListRuleItem) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use ListRuleItem.ProtoReflect.Descriptor instead.
+ func (*ListRuleItem) Descriptor() ([]byte, []int) {
+-	return file_app_router_command_command_proto_rawDescGZIP(), []int{15}
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{16}
+ }
+ 
+ func (x *ListRuleItem) GetTag() string {
+@@ -883,16 +960,24 @@ func (x *ListRuleItem) GetRuleTag() string {
+ 	return ""
+ }
+ 
++func (x *ListRuleItem) GetEdgepilotBalancer() *EdgePilotBalancer {
++	if x != nil {
++		return x.EdgepilotBalancer
++	}
++	return nil
++}
++
+ type ListRuleResponse struct {
+-	state         protoimpl.MessageState `protogen:"open.v1"`
+-	Rules         []*ListRuleItem        `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
+-	unknownFields protoimpl.UnknownFields
+-	sizeCache     protoimpl.SizeCache
++	state             protoimpl.MessageState `protogen:"open.v1"`
++	Rules             []*ListRuleItem        `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
++	EdgepilotReadback bool                   `protobuf:"varint,2,opt,name=edgepilot_readback,json=edgepilotReadback,proto3" json:"edgepilot_readback,omitempty"`
++	unknownFields     protoimpl.UnknownFields
++	sizeCache         protoimpl.SizeCache
+ }
+ 
+ func (x *ListRuleResponse) Reset() {
+ 	*x = ListRuleResponse{}
+-	mi := &file_app_router_command_command_proto_msgTypes[16]
++	mi := &file_app_router_command_command_proto_msgTypes[17]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -904,7 +989,7 @@ func (x *ListRuleResponse) String() string {
+ func (*ListRuleResponse) ProtoMessage() {}
+ 
+ func (x *ListRuleResponse) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_router_command_command_proto_msgTypes[16]
++	mi := &file_app_router_command_command_proto_msgTypes[17]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -917,7 +1002,7 @@ func (x *ListRuleResponse) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use ListRuleResponse.ProtoReflect.Descriptor instead.
+ func (*ListRuleResponse) Descriptor() ([]byte, []int) {
+-	return file_app_router_command_command_proto_rawDescGZIP(), []int{16}
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{17}
+ }
+ 
+ func (x *ListRuleResponse) GetRules() []*ListRuleItem {
+@@ -927,6 +1012,13 @@ func (x *ListRuleResponse) GetRules() []*ListRuleItem {
+ 	return nil
+ }
+ 
++func (x *ListRuleResponse) GetEdgepilotReadback() bool {
++	if x != nil {
++		return x.EdgepilotReadback
++	}
++	return false
++}
++
+ type Config struct {
+ 	state         protoimpl.MessageState `protogen:"open.v1"`
+ 	unknownFields protoimpl.UnknownFields
+@@ -935,7 +1027,7 @@ type Config struct {
+ 
+ func (x *Config) Reset() {
+ 	*x = Config{}
+-	mi := &file_app_router_command_command_proto_msgTypes[17]
++	mi := &file_app_router_command_command_proto_msgTypes[18]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -947,7 +1039,7 @@ func (x *Config) String() string {
+ func (*Config) ProtoMessage() {}
+ 
+ func (x *Config) ProtoReflect() protoreflect.Message {
+-	mi := &file_app_router_command_command_proto_msgTypes[17]
++	mi := &file_app_router_command_command_proto_msgTypes[18]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -960,7 +1052,7 @@ func (x *Config) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Config.ProtoReflect.Descriptor instead.
+ func (*Config) Descriptor() ([]byte, []int) {
+-	return file_app_router_command_command_proto_rawDescGZIP(), []int{17}
++	return file_app_router_command_command_proto_rawDescGZIP(), []int{18}
+ }
+ 
+ var File_app_router_command_command_proto protoreflect.FileDescriptor
+@@ -1025,13 +1117,22 @@ const file_app_router_command_command_proto_rawDesc = "" +
+ 	"\x0fAddRuleResponse\"-\n" +
+ 	"\x11RemoveRuleRequest\x12\x18\n" +
+ 	"\aruleTag\x18\x01 \x01(\tR\aruleTag\"\x14\n" +
+-	"\x12RemoveRuleResponse\"\x11\n" +
+-	"\x0fListRuleRequest\":\n" +
++	"\x12RemoveRuleResponse\"@\n" +
++	"\x0fListRuleRequest\x12-\n" +
++	"\x12edgepilot_readback\x18\x01 \x01(\bR\x11edgepilotReadback\"\x96\x01\n" +
++	"\x11EdgePilotBalancer\x12\x1c\n" +
++	"\tselectors\x18\x01 \x03(\tR\tselectors\x12!\n" +
++	"\ffallback_tag\x18\x02 \x01(\tR\vfallbackTag\x12!\n" +
++	"\foverride_tag\x18\x03 \x01(\tR\voverrideTag\x12\x1d\n" +
++	"\n" +
++	"least_load\x18\x04 \x01(\bR\tleastLoad\"\x95\x01\n" +
+ 	"\fListRuleItem\x12\x10\n" +
+ 	"\x03tag\x18\x01 \x01(\tR\x03tag\x12\x18\n" +
+-	"\aruleTag\x18\x02 \x01(\tR\aruleTag\"O\n" +
++	"\aruleTag\x18\x02 \x01(\tR\aruleTag\x12Y\n" +
++	"\x12edgepilot_balancer\x18\x03 \x01(\v2*.xray.app.router.command.EdgePilotBalancerR\x11edgepilotBalancer\"~\n" +
+ 	"\x10ListRuleResponse\x12;\n" +
+-	"\x05rules\x18\x01 \x03(\v2%.xray.app.router.command.ListRuleItemR\x05rules\"\b\n" +
++	"\x05rules\x18\x01 \x03(\v2%.xray.app.router.command.ListRuleItemR\x05rules\x12-\n" +
++	"\x12edgepilot_readback\x18\x02 \x01(\bR\x11edgepilotReadback\"\b\n" +
+ 	"\x06Config2\xa2\x06\n" +
+ 	"\x0eRoutingService\x12{\n" +
+ 	"\x15SubscribeRoutingStats\x125.xray.app.router.command.SubscribeRoutingStatsRequest\x1a'.xray.app.router.command.RoutingContext\"\x000\x01\x12a\n" +
+@@ -1056,7 +1157,7 @@ func file_app_router_command_command_proto_rawDescGZIP() []byte {
+ 	return file_app_router_command_command_proto_rawDescData
+ }
+ 
+-var file_app_router_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
++var file_app_router_command_command_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+ var file_app_router_command_command_proto_goTypes = []any{
+ 	(*RoutingContext)(nil),                 // 0: xray.app.router.command.RoutingContext
+ 	(*SubscribeRoutingStatsRequest)(nil),   // 1: xray.app.router.command.SubscribeRoutingStatsRequest
+@@ -1073,41 +1174,43 @@ var file_app_router_command_command_proto_goTypes = []any{
+ 	(*RemoveRuleRequest)(nil),              // 12: xray.app.router.command.RemoveRuleRequest
+ 	(*RemoveRuleResponse)(nil),             // 13: xray.app.router.command.RemoveRuleResponse
+ 	(*ListRuleRequest)(nil),                // 14: xray.app.router.command.ListRuleRequest
+-	(*ListRuleItem)(nil),                   // 15: xray.app.router.command.ListRuleItem
+-	(*ListRuleResponse)(nil),               // 16: xray.app.router.command.ListRuleResponse
+-	(*Config)(nil),                         // 17: xray.app.router.command.Config
+-	nil,                                    // 18: xray.app.router.command.RoutingContext.AttributesEntry
+-	(net.Network)(0),                       // 19: xray.common.net.Network
+-	(*serial.TypedMessage)(nil),            // 20: xray.common.serial.TypedMessage
++	(*EdgePilotBalancer)(nil),              // 15: xray.app.router.command.EdgePilotBalancer
++	(*ListRuleItem)(nil),                   // 16: xray.app.router.command.ListRuleItem
++	(*ListRuleResponse)(nil),               // 17: xray.app.router.command.ListRuleResponse
++	(*Config)(nil),                         // 18: xray.app.router.command.Config
++	nil,                                    // 19: xray.app.router.command.RoutingContext.AttributesEntry
++	(net.Network)(0),                       // 20: xray.common.net.Network
++	(*serial.TypedMessage)(nil),            // 21: xray.common.serial.TypedMessage
+ }
+ var file_app_router_command_command_proto_depIdxs = []int32{
+-	19, // 0: xray.app.router.command.RoutingContext.Network:type_name -> xray.common.net.Network
+-	18, // 1: xray.app.router.command.RoutingContext.Attributes:type_name -> xray.app.router.command.RoutingContext.AttributesEntry
++	20, // 0: xray.app.router.command.RoutingContext.Network:type_name -> xray.common.net.Network
++	19, // 1: xray.app.router.command.RoutingContext.Attributes:type_name -> xray.app.router.command.RoutingContext.AttributesEntry
+ 	0,  // 2: xray.app.router.command.TestRouteRequest.RoutingContext:type_name -> xray.app.router.command.RoutingContext
+ 	4,  // 3: xray.app.router.command.BalancerMsg.override:type_name -> xray.app.router.command.OverrideInfo
+ 	3,  // 4: xray.app.router.command.BalancerMsg.principle_target:type_name -> xray.app.router.command.PrincipleTargetInfo
+ 	5,  // 5: xray.app.router.command.GetBalancerInfoResponse.balancer:type_name -> xray.app.router.command.BalancerMsg
+-	20, // 6: xray.app.router.command.AddRuleRequest.config:type_name -> xray.common.serial.TypedMessage
+-	15, // 7: xray.app.router.command.ListRuleResponse.rules:type_name -> xray.app.router.command.ListRuleItem
+-	1,  // 8: xray.app.router.command.RoutingService.SubscribeRoutingStats:input_type -> xray.app.router.command.SubscribeRoutingStatsRequest
+-	2,  // 9: xray.app.router.command.RoutingService.TestRoute:input_type -> xray.app.router.command.TestRouteRequest
+-	6,  // 10: xray.app.router.command.RoutingService.GetBalancerInfo:input_type -> xray.app.router.command.GetBalancerInfoRequest
+-	8,  // 11: xray.app.router.command.RoutingService.OverrideBalancerTarget:input_type -> xray.app.router.command.OverrideBalancerTargetRequest
+-	10, // 12: xray.app.router.command.RoutingService.AddRule:input_type -> xray.app.router.command.AddRuleRequest
+-	12, // 13: xray.app.router.command.RoutingService.RemoveRule:input_type -> xray.app.router.command.RemoveRuleRequest
+-	14, // 14: xray.app.router.command.RoutingService.ListRule:input_type -> xray.app.router.command.ListRuleRequest
+-	0,  // 15: xray.app.router.command.RoutingService.SubscribeRoutingStats:output_type -> xray.app.router.command.RoutingContext
+-	0,  // 16: xray.app.router.command.RoutingService.TestRoute:output_type -> xray.app.router.command.RoutingContext
+-	7,  // 17: xray.app.router.command.RoutingService.GetBalancerInfo:output_type -> xray.app.router.command.GetBalancerInfoResponse
+-	9,  // 18: xray.app.router.command.RoutingService.OverrideBalancerTarget:output_type -> xray.app.router.command.OverrideBalancerTargetResponse
+-	11, // 19: xray.app.router.command.RoutingService.AddRule:output_type -> xray.app.router.command.AddRuleResponse
+-	13, // 20: xray.app.router.command.RoutingService.RemoveRule:output_type -> xray.app.router.command.RemoveRuleResponse
+-	16, // 21: xray.app.router.command.RoutingService.ListRule:output_type -> xray.app.router.command.ListRuleResponse
+-	15, // [15:22] is the sub-list for method output_type
+-	8,  // [8:15] is the sub-list for method input_type
+-	8,  // [8:8] is the sub-list for extension type_name
+-	8,  // [8:8] is the sub-list for extension extendee
+-	0,  // [0:8] is the sub-list for field type_name
++	21, // 6: xray.app.router.command.AddRuleRequest.config:type_name -> xray.common.serial.TypedMessage
++	15, // 7: xray.app.router.command.ListRuleItem.edgepilot_balancer:type_name -> xray.app.router.command.EdgePilotBalancer
++	16, // 8: xray.app.router.command.ListRuleResponse.rules:type_name -> xray.app.router.command.ListRuleItem
++	1,  // 9: xray.app.router.command.RoutingService.SubscribeRoutingStats:input_type -> xray.app.router.command.SubscribeRoutingStatsRequest
++	2,  // 10: xray.app.router.command.RoutingService.TestRoute:input_type -> xray.app.router.command.TestRouteRequest
++	6,  // 11: xray.app.router.command.RoutingService.GetBalancerInfo:input_type -> xray.app.router.command.GetBalancerInfoRequest
++	8,  // 12: xray.app.router.command.RoutingService.OverrideBalancerTarget:input_type -> xray.app.router.command.OverrideBalancerTargetRequest
++	10, // 13: xray.app.router.command.RoutingService.AddRule:input_type -> xray.app.router.command.AddRuleRequest
++	12, // 14: xray.app.router.command.RoutingService.RemoveRule:input_type -> xray.app.router.command.RemoveRuleRequest
++	14, // 15: xray.app.router.command.RoutingService.ListRule:input_type -> xray.app.router.command.ListRuleRequest
++	0,  // 16: xray.app.router.command.RoutingService.SubscribeRoutingStats:output_type -> xray.app.router.command.RoutingContext
++	0,  // 17: xray.app.router.command.RoutingService.TestRoute:output_type -> xray.app.router.command.RoutingContext
++	7,  // 18: xray.app.router.command.RoutingService.GetBalancerInfo:output_type -> xray.app.router.command.GetBalancerInfoResponse
++	9,  // 19: xray.app.router.command.RoutingService.OverrideBalancerTarget:output_type -> xray.app.router.command.OverrideBalancerTargetResponse
++	11, // 20: xray.app.router.command.RoutingService.AddRule:output_type -> xray.app.router.command.AddRuleResponse
++	13, // 21: xray.app.router.command.RoutingService.RemoveRule:output_type -> xray.app.router.command.RemoveRuleResponse
++	17, // 22: xray.app.router.command.RoutingService.ListRule:output_type -> xray.app.router.command.ListRuleResponse
++	16, // [16:23] is the sub-list for method output_type
++	9,  // [9:16] is the sub-list for method input_type
++	9,  // [9:9] is the sub-list for extension type_name
++	9,  // [9:9] is the sub-list for extension extendee
++	0,  // [0:9] is the sub-list for field type_name
+ }
+ 
+ func init() { file_app_router_command_command_proto_init() }
+@@ -1121,7 +1224,7 @@ func file_app_router_command_command_proto_init() {
+ 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
+ 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_router_command_command_proto_rawDesc), len(file_app_router_command_command_proto_rawDesc)),
+ 			NumEnums:      0,
+-			NumMessages:   19,
++			NumMessages:   20,
+ 			NumExtensions: 0,
+ 			NumServices:   1,
+ 		},
+diff --git a/app/router/command/command.proto b/app/router/command/command.proto
+index c9e604a..ee9d3fb 100644
+--- a/app/router/command/command.proto
++++ b/app/router/command/command.proto
+@@ -105,15 +105,26 @@ message RemoveRuleRequest {
+ 
+ message RemoveRuleResponse {}
+ 
+-message ListRuleRequest {}
++message ListRuleRequest {
++  bool edgepilot_readback = 1;
++}
++
++message EdgePilotBalancer {
++  repeated string selectors = 1;
++  string fallback_tag = 2;
++  string override_tag = 3;
++  bool least_load = 4;
++}
+ 
+ message ListRuleItem {
+   string tag = 1;
+   string ruleTag = 2;
++  EdgePilotBalancer edgepilot_balancer = 3;
+ }
+ 
+ message ListRuleResponse{
+   repeated ListRuleItem rules = 1;
++  bool edgepilot_readback = 2;
+ }
+ 
+ service RoutingService {
+diff --git a/app/router/edgepilot_readback_test.go b/app/router/edgepilot_readback_test.go
+new file mode 100644
+index 0000000..0c622e5
+--- /dev/null
++++ b/app/router/edgepilot_readback_test.go
+@@ -0,0 +1,29 @@
++package router
++
++import (
++	"slices"
++	"testing"
++)
++
++func TestEdgePilotReadsBoundBalancerFromRules(t *testing.T) {
++	b := &Balancer{selectors: []string{"enabled"}, fallbackTag: "fallback", strategy: &LeastLoadStrategy{}}
++	b.override.Put("override")
++	r := &Router{}
++	r.rules.Store(&[]*Rule{{RuleTag: "active", Balancer: b}, {RuleTag: "blocked", Tag: "block"}})
++	r.balancers.Store(&map[string]*Balancer{"unrelated": {selectors: []string{"frozen"}}})
++	read := r.EdgePilotListRules()
++	selectors, fallback, override, leastLoad, present := read[0].(*Route).EdgePilotBalancer()
++	if !present || !leastLoad || fallback != "fallback" || override != "override" || !slices.Equal(selectors, []string{"enabled"}) {
++		t.Fatalf("unexpected balancer %v %q %q %v %v", selectors, fallback, override, leastLoad, present)
++	}
++	selectors[0] = "mutated"
++	if b.selectors[0] != "enabled" {
++		t.Fatal("readback shares routing memory")
++	}
++	if _, _, _, _, present := read[1].(*Route).EdgePilotBalancer(); present {
++		t.Fatal("blocked rule has no balancer")
++	}
++	if _, _, _, _, present := r.ListRule()[0].(*Route).EdgePilotBalancer(); present {
++		t.Fatal("legacy listing should omit balancer readback")
++	}
++}
+diff --git a/app/router/router.go b/app/router/router.go
+index 41c463e..cb1c276 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -3,6 +3,7 @@ package router
+ import (
+ 	"context"
+ 	"maps"
++	"slices"
+ 	"sync"
+ 	"sync/atomic"
+ 
+@@ -36,6 +37,7 @@ type Route struct {
+ 	outboundGroupTags []string
+ 	outboundTag       string
+ 	ruleTag           string
++	balancer          *Balancer
+ }
+ 
+ // Init initializes the Router.
+@@ -191,17 +193,42 @@ func (r *Router) RemoveRule(tag string) error {
+ 
+ // ListRule implements routing.Router
+ func (r *Router) ListRule() []routing.Route {
++	return r.listRule(false)
++}
++
++func (r *Router) EdgePilotListRules() []routing.Route {
++	// Script routing does not dispatch through these immutable rules.
++	if r.script != nil {
++		return nil
++	}
++	return r.listRule(true)
++}
++
++func (r *Router) listRule(readback bool) []routing.Route {
+ 	rules := *r.rules.Load()
+ 	ruleList := make([]routing.Route, 0, len(rules))
+ 	for _, rule := range rules {
+-		ruleList = append(ruleList, &Route{
++		entry := &Route{
+ 			outboundTag: rule.Tag,
+ 			ruleTag:     rule.RuleTag,
+-		})
++		}
++		if readback {
++			entry.balancer = rule.Balancer
++		}
++		ruleList = append(ruleList, entry)
+ 	}
+ 	return ruleList
+ }
+ 
++func (r *Route) EdgePilotBalancer() (selectors []string, fallback, override string, leastLoad, present bool) {
++	b := r.balancer
++	if b == nil {
++		return nil, "", "", false, false
++	}
++	_, leastLoad = b.strategy.(*LeastLoadStrategy)
++	return slices.Clone(b.selectors), b.fallbackTag, b.override.Get(), leastLoad, true
++}
++
+ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
+ 	// SkipDNSResolve is set from DNS module.
+ 	// the DOH remote server maybe a domain name,

@@ -89,11 +89,19 @@ jobs:
           unzip -q upstream.zip
           mv "Xray-core-$XRAY_COMMIT" upstream
           git -C upstream init -q
-          git -C upstream apply --whitespace=error "$patch_dir/$version.patch"
-          git -C upstream apply --whitespace=error "$patch_dir/$version-burst-fallback.patch"
-          round_patch="$patch_dir/$version-burst-rounds.patch"
+          base_dir="$patch_dir"
+          if [[ -n "${BASE_PATCH_RELEASE:-}" ]]; then
+            base_dir="$GITHUB_WORKSPACE/patches/$BASE_PATCH_RELEASE"
+          fi
+          git -C upstream apply --whitespace=error "$base_dir/$version.patch"
+          git -C upstream apply --whitespace=error "$base_dir/$version-burst-fallback.patch"
+          round_patch="$base_dir/$version-burst-rounds.patch"
           if [[ "$revision" != 0 || -n "$AUTO_RELEASE" || -f "$round_patch" ]]; then
             git -C upstream apply --whitespace=error "$round_patch"
+          fi
+          readback_patch="$patch_dir/$version-readback.patch"
+          if [[ -n "${BASE_PATCH_RELEASE:-}" || -f "$readback_patch" ]]; then
+            git -C upstream apply --whitespace=error "$readback_patch"
           fi
           printf 'release=%s\n' "$release" >> "$GITHUB_OUTPUT"
           printf 'XRAY_VERSION=%s\nXRAY_RELEASE=%s\nXRAY_REVISION=%s\nXRAY_COMMIT=%s\nRULES_COMMIT=%s\n' \
@@ -125,8 +133,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go test -pgo=off ./app/dispatcher ./app/proxyman/outbound ./app/router \
-            ./app/stats/command ./app/observatory/burst ./infra/conf
+          go test -pgo=off ./app/dispatcher ./app/proxyman/outbound ./app/router ./app/router/command \
+            ./app/stats/command ./app/observatory/burst ./app/observatory/command ./infra/conf
           mkdir -p "$GITHUB_WORKSPACE/package"
           binary="$GITHUB_WORKSPACE/package/xray"
           build="$XRAY_COMMIT-edgepilot"
@@ -144,6 +152,10 @@ jobs:
           [[ "$version_output" == *"$build ("* ]]
           grep -aFq 'edgepilot:business-sessions:v1' "$binary"
           grep -aFq 'fallbackDestinations' "$binary"
+          if [[ -f "$XRAY_PATCH_DIR/$XRAY_VERSION-readback.patch" ]]; then
+            grep -aFq 'edgepilot_readback' "$binary"
+            grep -aFq 'completed_unix_nano' "$binary"
+          fi
 
       - name: Package release
         if: steps.prepare.outputs.release != ''
