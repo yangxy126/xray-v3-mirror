@@ -72,7 +72,11 @@ cron(每 12h) ──► 查上游 releases/latest
 
 `edgepilot-v*` 标签发布 Linux amd64 v3 补丁版，供 EdgePilot 使用。它支持业务会话排空和 Burst 备用探测。Release 包含 `Xray-edgepilot-linux-64-v3.zip`、对应的 SHA-256 清单和 `xray-release.json`。普通镜像继续使用原来的标签和下载地址。
 
-每个版本的补丁与上游源码、规则数据的固定提交及 SHA-256 记录在 `patches/v<版本>/`。适配新版本时，提交更新后的两份补丁与 `sources.env`，通过合并请求的构建和测试后，在 `main` 上推对应的 `edgepilot-v<版本>` 标签。标签工作流重新测试、构建并发布。
+**自动跟版**在北京时间 08:41 和 20:41 检查上游最新正式版。上游版本已由同版或更新的 EdgePilot 发布覆盖时，检查结束。发现新版后，工作流从已经维护的版本中取三份补丁（业务会话排空、Burst 备用探测及轮次清理），固定新版源码提交与归档 SHA-256，沿用已固定的规则数据，再应用补丁、运行测试并构建 Linux amd64 v3。
+
+构建验收通过后，工作流把补丁和 `sources.env` 写入 `main` 的 `patches/v<版本>/`，创建 `edgepilot-v<版本>` 标签并发布附件。补丁应用、测试或构建失败时，GitHub Actions 标记失败，不创建新版本。若只是发布附件失败，下次检查可继续使用已保存的补丁与标签。
+
+在 **Actions → Build EdgePilot Xray → Run workflow** 可以立即检查。勾选 `verify_only` 会对当前上游正式版重新走补丁、测试和打包流程，产物留在该次 Actions 运行中。如果新版需要手工调整补丁，将三份补丁和 `sources.env` 放入对应版本目录，通过合并请求测试后可手动触发跟版。为同一上游版本发布修订时，使用 `patches/v<版本>-r<修订>/` 和 `edgepilot-v<版本>-r<修订>` 标签。
 
 ### 普通版
 
