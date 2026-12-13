@@ -1,0 +1,850 @@
+diff --git a/app/proxyman/outbound/edgepilot_runtime_test.go b/app/proxyman/outbound/edgepilot_runtime_test.go
+new file mode 100644
+index 0000000..f6fb42f
+--- /dev/null
++++ b/app/proxyman/outbound/edgepilot_runtime_test.go
+@@ -0,0 +1,44 @@
++package outbound
++
++import (
++	"sync"
++	"testing"
++
++	"github.com/xtls/xray-core/features/outbound"
++)
++
++type edgePilotHandler struct{ outbound.Handler }
++
++func (edgePilotHandler) Tag() string { return "nf.node.fixture" }
++
++func TestEdgePilotConcurrentSelection(t *testing.T) {
++	manager, err := New(t.Context(), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	selectors := []string{"nf.node."}
++	var readers sync.WaitGroup
++	for range 4 {
++		readers.Go(func() {
++			for range 1000 {
++				manager.Select(selectors)
++			}
++		})
++	}
++	handler := edgePilotHandler{}
++	for range 100 {
++		if err := manager.AddHandler(t.Context(), handler); err != nil {
++			t.Fatal(err)
++		}
++		if len(manager.Select(selectors)) != 1 {
++			t.Fatal("missing newly added handler")
++		}
++		if err := manager.RemoveHandler(t.Context(), handler.Tag()); err != nil {
++			t.Fatal(err)
++		}
++		if len(manager.Select(selectors)) != 0 {
++			t.Fatal("removed handler still selected")
++		}
++	}
++	readers.Wait()
++}
+diff --git a/app/proxyman/outbound/outbound.go b/app/proxyman/outbound/outbound.go
+index d865428..6d96f00 100644
+--- a/app/proxyman/outbound/outbound.go
++++ b/app/proxyman/outbound/outbound.go
+@@ -163,13 +163,13 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
+ // Select implements outbound.HandlerSelector.
+ func (m *Manager) Select(selectors []string) []string {
+ 	key := strings.Join(selectors, ",")
++	m.access.RLock()
++	defer m.access.RUnlock()
++
+ 	if cache, ok := m.tagsCache.Load(key); ok {
+ 		return cache.([]string)
+ 	}
+ 
+-	m.access.RLock()
+-	defer m.access.RUnlock()
+-
+ 	tags := make([]string, 0, len(selectors))
+ 
+ 	for tag := range m.taggedHandler {
+diff --git a/transport/internet/memory_settings.go b/transport/internet/memory_settings.go
+index 6277151..acdad29 100644
+--- a/transport/internet/memory_settings.go
++++ b/transport/internet/memory_settings.go
+@@ -3,6 +3,7 @@ package internet
+ import (
+ 	"context"
+ 	"reflect"
++	"sync"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -20,6 +21,10 @@ type MemoryStreamConfig struct {
+ 	FinalMask        *finalmask.FinalMask
+ 	QuicParams       *QuicParams
+ 	SocketSettings   *SocketConfig
++	// Keep transport state scoped to the owning outbound. DialerAccess
++	// protects both the cache and lazy download stream initialization.
++	DialerAccess     sync.Mutex
++	DialerCache      map[net.Destination]any
+ 	DownloadSettings *MemoryStreamConfig
+ }
+ 
+diff --git a/transport/internet/splithttp/client.go b/transport/internet/splithttp/client.go
+index a2b5f75..4f38275 100644
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -48,12 +48,17 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 	// this is done when the TCP/UDP connection to the server was established,
+ 	// and we can unblock the Dial function and print correct net addresses in
+ 	// logs
+-	gotConn := done.New()
++	type dialResult struct {
++		conn net.Conn
++		err  error
++	}
++	ready := make(chan dialResult, 1)
+ 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+ 		GotConn: func(connInfo httptrace.GotConnInfo) {
+-			remoteAddr = connInfo.Conn.RemoteAddr()
+-			localAddr = connInfo.Conn.LocalAddr()
+-			gotConn.Close()
++			select {
++			case ready <- dialResult{conn: connInfo.Conn}:
++			default:
++			}
+ 		},
+ 	})
+ 
+@@ -61,14 +66,18 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 	if body != nil {
+ 		method = c.transportConfig.GetNormalizedUplinkHTTPMethod() // stream-up/one
+ 	}
+-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, body)
++	// The original dial context can expire after the stream is established.
++	// Transfer request cancellation to the stream once GotConn fires.
++	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
++	req, err := http.NewRequestWithContext(streamCtx, method, url, body)
+ 	if err != nil {
++		cancel()
+ 		errors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
+ 		return nil, nil, nil, err
+ 	}
+ 	c.transportConfig.FillStreamRequest(req, sessionId, "")
+ 
+-	wrc = &WaitReadCloser{wait: done.New()}
++	stream := &WaitReadCloser{wait: done.New(), cancel: cancel}
+ 	go func() {
+ 		resp, err := c.client.Do(req)
+ 		if err != nil {
+@@ -76,9 +85,12 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 				c.closed.Store(true)
+ 				errors.LogInfoInner(ctx, err, "failed to "+method+" "+url)
+ 			}
+-			gotConn.Close()
++			select {
++			case ready <- dialResult{err: err}:
++			default:
++			}
+ 			common.Close(body)
+-			wrc.Close()
++			stream.Close()
+ 			return
+ 		}
+ 		if resp.StatusCode != 200 && !uploadOnly {
+@@ -88,14 +100,22 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 			io.Copy(io.Discard, resp.Body)
+ 			resp.Body.Close() // if it is called immediately, the upload will be interrupted also
+ 			common.Close(body)
+-			wrc.Close()
++			stream.Close()
+ 			return
+ 		}
+-		wrc.(*WaitReadCloser).Set(resp.Body)
++		stream.Set(resp.Body)
+ 	}()
+ 
+-	<-gotConn.Wait()
+-	return
++	select {
++	case <-ctx.Done():
++		stream.Close()
++		return nil, nil, nil, ctx.Err()
++	case result := <-ready:
++		if result.err != nil {
++			return nil, nil, nil, result.err
++		}
++		return stream, result.conn.RemoteAddr(), result.conn.LocalAddr(), nil
++	}
+ }
+ 
+ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
+@@ -190,6 +210,7 @@ func (c *DefaultDialerClient) Close() error {
+ type WaitReadCloser struct {
+ 	wait   *done.Instance
+ 	reader atomic.Pointer[io.ReadCloser]
++	cancel context.CancelFunc
+ }
+ 
+ func (w *WaitReadCloser) Set(rc io.ReadCloser) {
+@@ -214,6 +235,9 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
+ }
+ 
+ func (w *WaitReadCloser) Close() error {
++	if w.cancel != nil {
++		w.cancel()
++	}
+ 	w.wait.Close()
+ 	if p := w.reader.Swap(nil); p != nil {
+ 		return (*p).Close()
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index b52f5a7..3122e03 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -34,16 +34,6 @@ import (
+ 	"golang.org/x/net/http2"
+ )
+ 
+-type dialerConf struct {
+-	net.Destination
+-	*internet.MemoryStreamConfig
+-}
+-
+-var (
+-	globalDialerMap    map[dialerConf]*XmuxManager
+-	globalDialerAccess sync.Mutex
+-)
+-
+ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+ 
+@@ -51,16 +41,14 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 		return &BrowserDialerClient{transportConfig: streamSettings.ProtocolSettings.(*Config)}, nil
+ 	}
+ 
+-	globalDialerAccess.Lock()
+-	defer globalDialerAccess.Unlock()
++	streamSettings.DialerAccess.Lock()
++	defer streamSettings.DialerAccess.Unlock()
+ 
+-	if globalDialerMap == nil {
+-		globalDialerMap = make(map[dialerConf]*XmuxManager)
++	if streamSettings.DialerCache == nil {
++		streamSettings.DialerCache = make(map[net.Destination]any)
+ 	}
+ 
+-	key := dialerConf{dest, streamSettings}
+-
+-	xmuxManager, found := globalDialerMap[key]
++	xmuxManager, found := streamSettings.DialerCache[dest].(*XmuxManager)
+ 
+ 	if !found {
+ 		transportConfig := streamSettings.ProtocolSettings.(*Config)
+@@ -72,7 +60,7 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 		xmuxManager = NewXmuxManager(xmuxConfig, func() XmuxConn {
+ 			return createHTTPClient(dest, streamSettings)
+ 		})
+-		globalDialerMap[key] = xmuxManager
++		streamSettings.DialerCache[dest] = xmuxManager
+ 	}
+ 
+ 	xmuxClient := xmuxManager.GetXmuxClient(ctx)
+@@ -110,14 +98,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 	var gotlsConfig *gotls.Config
+ 
+ 	if tlsConfig != nil {
+-		gotlsConfig = tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++		gotlsConfig = tlsConfig.GetBaseTLSConfig(tls.WithDestination(dest))
+ 	}
+ 
+ 	transportConfig := streamSettings.ProtocolSettings.(*Config)
+ 
+ 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
+ 		var conn net.Conn
+-		var err error
++		connTLS, err := tlsConfig.WithECH(ctxInner, gotlsConfig)
++		if err != nil {
++			return nil, err
++		}
+ 		if streamSettings.FinalMask != nil {
+ 			conn, err = streamSettings.FinalMask.DialTCP(ctxInner, dest)
+ 		} else {
+@@ -131,14 +122,15 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 			return reality.UClient(conn, realityConfig, ctxInner, dest)
+ 		}
+ 
+-		if gotlsConfig != nil {
++		if connTLS != nil {
+ 			if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
+-				conn = tls.UClient(conn, gotlsConfig, fingerprint)
++				conn = tls.UClient(conn, connTLS, fingerprint)
+ 				if err := conn.(*tls.UConn).HandshakeContext(ctxInner); err != nil {
++					conn.Close()
+ 					return nil, err
+ 				}
+ 			} else {
+-				conn = tls.Client(conn, gotlsConfig)
++				conn = tls.Client(conn, connTLS)
+ 			}
+ 		}
+ 
+@@ -192,6 +184,10 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 			QUICConfig:      quicConfig,
+ 			TLSClientConfig: gotlsConfig,
+ 			Dial: func(ctx context.Context, addr string, tlsCfg *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
++				tlsCfg, err := tlsConfig.WithECH(ctx, tlsCfg)
++				if err != nil {
++					return nil, err
++				}
+ 				var pktConn net.PacketConn
+ 				var udpAddr net.Addr
+ 				if streamSettings.FinalMask != nil {
+@@ -227,6 +223,8 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 
+ 				conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, cfg)
+ 				if err != nil {
++					tr.Close()
++					pktConn.Close()
+ 					return nil, err
+ 				}
+ 				context.AfterFunc(conn.Context(), func() { tr.Close(); pktConn.Close() })
+@@ -290,6 +288,27 @@ func init() {
+ 	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
+ }
+ 
++func downloadStream(stream *internet.MemoryStreamConfig, settings *internet.StreamConfig) (*internet.MemoryStreamConfig, error) {
++	stream.DialerAccess.Lock()
++	defer stream.DialerAccess.Unlock()
++	if stream.DownloadSettings != nil {
++		return stream.DownloadSettings, nil
++	}
++	download, err := internet.ToMemoryStreamConfig(settings)
++	if err != nil {
++		return nil, err
++	}
++	config, ok := download.ProtocolSettings.(*Config)
++	if !ok || config == nil || download.Destination == nil || download.Destination.Address == nil || download.Destination.Port == 0 {
++		return nil, errors.New("invalid XHTTP downloadSettings")
++	}
++	if stream.SocketSettings != nil && stream.SocketSettings.Penetrate {
++		download.SocketSettings = stream.SocketSettings
++	}
++	stream.DownloadSettings = download
++	return download, nil
++}
++
+ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+ 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+@@ -351,16 +370,11 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 	httpClient2 := httpClient
+ 	xmuxClient2 := xmuxClient
+ 	if transportConfiguration.DownloadSettings != nil {
+-		globalDialerAccess.Lock()
+-		if streamSettings.DownloadSettings == nil {
+-			streamSettings.DownloadSettings = common.Must2(internet.ToMemoryStreamConfig(transportConfiguration.DownloadSettings))
+-			if streamSettings.SocketSettings != nil && streamSettings.SocketSettings.Penetrate {
+-				streamSettings.DownloadSettings.SocketSettings = streamSettings.SocketSettings
+-			}
++		memory2, err := downloadStream(streamSettings, transportConfiguration.DownloadSettings)
++		if err != nil {
++			return nil, err
+ 		}
+-		globalDialerAccess.Unlock()
+-		memory2 := streamSettings.DownloadSettings
+-		dest2 := *memory2.Destination // just panic
++		dest2 := *memory2.Destination
+ 		tlsConfig2 := tls.ConfigFromStreamSettings(memory2)
+ 		realityConfig2 := reality.ConfigFromStreamSettings(memory2)
+ 		httpVersion2 := decideHTTPVersion(tlsConfig2, realityConfig2)
+@@ -426,7 +440,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 			xmuxClient.LeftRequests.Add(-1)
+ 		}
+ 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, false)
+-		if err != nil { // browser dialer only
++		if err != nil {
++			conn.onClose()
++			writer.Close()
+ 			return nil, err
+ 		}
+ 		return stat.Connection(&conn), nil
+@@ -435,7 +451,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 			xmuxClient2.LeftRequests.Add(-1)
+ 		}
+ 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
+-		if err != nil { // browser dialer only
++		if err != nil {
++			conn.onClose()
++			writer.Close()
+ 			return nil, err
+ 		}
+ 	}
+@@ -444,7 +462,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 			xmuxClient.LeftRequests.Add(-1)
+ 		}
+ 		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, true)
+-		if err != nil { // browser dialer only
++		if err != nil {
++			conn.Close()
+ 			return nil, err
+ 		}
+ 		return stat.Connection(&conn), nil
+diff --git a/transport/internet/splithttp/edgepilot_runtime_test.go b/transport/internet/splithttp/edgepilot_runtime_test.go
+new file mode 100644
+index 0000000..91571c9
+--- /dev/null
++++ b/transport/internet/splithttp/edgepilot_runtime_test.go
+@@ -0,0 +1,98 @@
++package splithttp
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func TestEdgePilotSlowECHIsolated(t *testing.T) {
++	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	ln.SetDeadline(time.Now().Add(5 * time.Second))
++	dest := xnet.TCPDestination(xnet.LocalHostIP, 443)
++	hot := &internet.MemoryStreamConfig{ProtocolSettings: &Config{}}
++	_, cached := getHTTPClient(t.Context(), dest, hot)
++	slow := &internet.MemoryStreamConfig{
++		ProtocolSettings: &Config{Mode: "stream-one"},
++		SecuritySettings: &tls.Config{ServerName: "fixture.example", EchConfigList: "https://" + ln.Addr().String() + "/dns-query"},
++	}
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	finished := make(chan error, 1)
++	go func() {
++		conn, err := Dial(ctx, dest, slow)
++		if conn != nil {
++			conn.Close()
++		}
++		finished <- err
++	}()
++	stalled, err := ln.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stalled.Close()
++	reused := make(chan *XmuxClient, 1)
++	go func() {
++		_, client := getHTTPClient(ctx, dest, hot)
++		reused <- client
++	}()
++	select {
++	case client := <-reused:
++		if cached == nil || cached != client {
++			t.Fatal("hot pool lost its client")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("slow DoH blocked another outbound")
++	}
++	cancel()
++	select {
++	case err := <-finished:
++		if !errors.Is(err, context.Canceled) {
++			t.Fatalf("unexpected dial result: %v", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("canceled XHTTP dial waited for DoH")
++	}
++}
++
++func TestEdgePilotEstablishedStreamOutlivesDial(t *testing.T) {
++	release := make(chan struct{})
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		<-release
++		io.WriteString(w, "alive")
++	}))
++	defer server.Close()
++	ctx, cancel := context.WithCancel(t.Context())
++	client := &DefaultDialerClient{transportConfig: &Config{}, client: server.Client()}
++	stream, _, _, err := client.OpenStream(ctx, server.URL, "test", nil, false)
++	cancel()
++	close(release)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stream.Close()
++	body, err := io.ReadAll(stream)
++	if err != nil || string(body) != "alive" {
++		t.Fatalf("lost active stream: %q %v", body, err)
++	}
++}
++
++func TestEdgePilotInvalidDownloadSettings(t *testing.T) {
++	stream := new(internet.MemoryStreamConfig)
++	if _, err := downloadStream(stream, &internet.StreamConfig{}); err == nil || stream.DownloadSettings != nil {
++		t.Fatal("invalid download stream was published")
++	}
++}
+diff --git a/transport/internet/tls/config.go b/transport/internet/tls/config.go
+index 71bd6ce..d80bef8 100644
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -366,6 +366,18 @@ func (r *RandCarrier) Read(p []byte) (n int, err error) {
+ 
+ // GetTLSConfig converts this Config into tls.Config.
+ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
++	config := c.GetBaseTLSConfig(opts...)
++	if c != nil && (len(c.EchConfigList) > 0 || len(c.EchServerKeys) > 0) {
++		if err := ApplyECH(c, config); err != nil {
++			errors.LogError(context.Background(), err)
++		}
++	}
++	return config
++}
++
++// GetBaseTLSConfig prepares a reusable config. Call WithECH before dialing
++// so a DNS lookup never runs under a transport pool lock or outlives its TTL.
++func (c *Config) GetBaseTLSConfig(opts ...Option) *tls.Config {
+ 	root, err := c.getCertPool()
+ 	if err != nil {
+ 		errors.LogErrorInner(context.Background(), err, "failed to load system root certificate")
+@@ -473,13 +485,6 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
+ 			config.KeyLogWriter = writer
+ 		}
+ 	}
+-	if len(c.EchConfigList) > 0 || len(c.EchServerKeys) > 0 {
+-		err := ApplyECH(c, config)
+-		if err != nil {
+-			errors.LogError(context.Background(), err)
+-		}
+-	}
+-
+ 	return config
+ }
+ 
+diff --git a/transport/internet/tls/ech.go b/transport/internet/tls/ech.go
+index 171b60b..dc0e174 100644
+--- a/transport/internet/tls/ech.go
++++ b/transport/internet/tls/ech.go
+@@ -29,6 +29,23 @@ import (
+ )
+ 
+ func ApplyECH(c *Config, config *tls.Config) error {
++	return applyECH(context.Background(), c, config)
++}
++
++// WithECH resolves ECH only for a new physical connection. A failed lookup
++// must not poison the shared TLS config or allow a plaintext ClientHello.
++func (c *Config) WithECH(ctx context.Context, base *tls.Config) (*tls.Config, error) {
++	if c == nil || (len(c.EchConfigList) == 0 && len(c.EchServerKeys) == 0) {
++		return base, nil
++	}
++	config := base.Clone()
++	if err := applyECH(ctx, c, config); err != nil {
++		return nil, err
++	}
++	return config, nil
++}
++
++func applyECH(ctx context.Context, c *Config, config *tls.Config) error {
+ 	var ECHConfig []byte
+ 	var err error
+ 
+@@ -70,7 +87,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
+ 			if nameToQuery == "" {
+ 				return errors.New("Using DNS for ECH Config needs serverName or use Server format example.com+https://1.1.1.1/dns-query")
+ 			}
+-			ECHConfig, err = QueryRecord(nameToQuery, DNSServer, c.EchSocketSettings)
++			ECHConfig, err = queryRecord(ctx, nameToQuery, DNSServer, c.EchSocketSettings)
+ 			if err != nil {
+ 				return errors.New("Failed to query ECH DNS record for domain: ", nameToQuery, " at server: ", DNSServer).Base(err)
+ 			}
+@@ -88,8 +105,15 @@ func ApplyECH(c *Config, config *tls.Config) error {
+ 
+ type ECHConfigCache struct {
+ 	configRecord atomic.Pointer[echConfigRecord]
+-	// updateLock is not for preventing concurrent read/write, but for preventing concurrent update
+-	UpdateLock sync.Mutex
++	UpdateLock   sync.Mutex
++	inflight     *echQuery
++}
++
++type echQuery struct {
++	done     chan struct{}
++	config   []byte
++	err      error
++	canceled bool
+ }
+ 
+ type echConfigRecord struct {
+@@ -109,37 +133,26 @@ func ECHCacheKey(server, domain string, sockopt *internet.SocketConfig) string {
+ 	return server + "|" + domain + "|" + fmt.Sprintf("%p", sockopt)
+ }
+ 
+-// Update updates the ECH config for given domain and server.
+-// this method is concurrent safe, only one update request will be sent, others get the cache.
+-// if isLockedUpdate is true, it will not try to acquire the lock.
+-func (c *ECHConfigCache) Update(domain string, server string, isLockedUpdate bool, sockopt *internet.SocketConfig) ([]byte, error) {
+-	if !isLockedUpdate {
+-		c.UpdateLock.Lock()
+-		defer c.UpdateLock.Unlock()
++func (c *ECHConfigCache) refresh(ctx context.Context, q *echQuery, domain, server string, sockopt *internet.SocketConfig) {
++	config, ttl, err := dnsQuery(ctx, server, domain, sockopt)
++	c.UpdateLock.Lock()
++	defer c.UpdateLock.Unlock()
++	if err == nil {
++		c.configRecord.Store(&echConfigRecord{config: config, expire: time.Now().Add(time.Duration(ttl) * time.Second)})
+ 	}
+-	// Double check cache after acquiring lock
+-	configRecord := c.configRecord.Load()
+-	if configRecord.expire.After(time.Now()) {
+-		errors.LogDebug(context.Background(), "Cache hit for domain after double check: ", domain)
+-		return configRecord.config, nil
+-	}
+-	// Query ECH config from DNS server
+-	errors.LogDebug(context.Background(), "Trying to query ECH config for domain: ", domain, " with ECH server: ", server)
+-	echConfig, ttl, err := dnsQuery(server, domain, sockopt)
+-	if err != nil {
+-		return nil, err
+-	}
+-	configRecord = &echConfigRecord{
+-		config: echConfig,
+-		expire: time.Now().Add(time.Duration(ttl) * time.Second),
+-	}
+-	c.configRecord.Store(configRecord)
+-	return configRecord.config, nil
++	q.config, q.err = config, err
++	q.canceled = err != nil && ctx.Err() != nil
++	c.inflight = nil
++	close(q.done)
+ }
+ 
+ // QueryRecord returns the ECH config for given domain.
+ // If the record is not in cache or expired, it will query the DNS server and update the cache.
+ func QueryRecord(domain string, server string, sockopt *internet.SocketConfig) ([]byte, error) {
++	return queryRecord(context.Background(), domain, server, sockopt)
++}
++
++func queryRecord(ctx context.Context, domain, server string, sockopt *internet.SocketConfig) ([]byte, error) {
+ 	GlobalECHConfigCacheKey := ECHCacheKey(server, domain, sockopt)
+ 	echConfigCache, ok := GlobalECHConfigCache.Load(GlobalECHConfigCacheKey)
+ 	if !ok {
+@@ -153,26 +166,55 @@ func QueryRecord(domain string, server string, sockopt *internet.SocketConfig) (
+ 		return configRecord.config, nil
+ 	}
+ 
+-	// If expire is zero value, it means we are in initial state, wait for the query to finish
+-	// otherwise return old value immediately and update in a goroutine
+-	// but if the cache is too old, wait for update
+-	if configRecord.expire.IsZero() || configRecord.expire.Add(time.Hour*4).Before(time.Now()) {
+-		return echConfigCache.Update(domain, server, false, sockopt)
+-	} else {
+-		// If someone already acquired the lock, it means it is updating, do not start another update goroutine
+-		if echConfigCache.UpdateLock.TryLock() {
+-			go func() {
+-				defer echConfigCache.UpdateLock.Unlock()
+-				echConfigCache.Update(domain, server, true, sockopt)
+-			}()
++	// Coalesce cold lookups, but let each waiting dial cancel independently.
++	// A canceled leader may be retried by another live dial.
++	for ctx.Err() == nil {
++		echConfigCache.UpdateLock.Lock()
++		record := echConfigCache.configRecord.Load()
++		now := time.Now()
++		if record.expire.After(now) {
++			echConfigCache.UpdateLock.Unlock()
++			return record.config, nil
++		}
++		q := echConfigCache.inflight
++		leader := q == nil
++		if leader {
++			q = &echQuery{done: make(chan struct{})}
++			echConfigCache.inflight = q
++		}
++		echConfigCache.UpdateLock.Unlock()
++		if record.expire.Add(4 * time.Hour).After(now) {
++			if leader {
++				go echConfigCache.refresh(context.Background(), q, domain, server, sockopt)
++			}
++			return record.config, nil
++		}
++		if leader {
++			echConfigCache.refresh(ctx, q, domain, server, sockopt)
++			return q.config, q.err
++		}
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-q.done:
++			if !q.canceled {
++				return q.config, q.err
++			}
+ 		}
+-		return configRecord.config, nil
+ 	}
++	return nil, ctx.Err()
+ }
+ 
+ // dnsQuery is the real func for sending type65 query for given domain to given DNS server.
+ // return ECH config, TTL and error
+-func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]byte, uint32, error) {
++func dnsQuery(ctx context.Context, server string, domain string, sockopt *internet.SocketConfig) ([]byte, uint32, error) {
++	// Inherit cancellation, never the outer HTTP trace. In particular a DoH
++	// GotConn must not mark the XHTTP stream as established.
++	dnsCtx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	stop := context.AfterFunc(ctx, cancel)
++	defer stop()
++	ctx = dnsCtx
+ 	m := new(dns.Msg)
+ 	var dnsResolve []byte
+ 	m.SetQuestion(dns.Fqdn(domain), dns.TypeHTTPS)
+@@ -199,6 +241,8 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
+ 				IdleConnTimeout: net.ConnIdleTimeout,
+ 				ReadIdleTimeout: net.ChromeH2KeepAlivePeriod,
+ 				DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
++					ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++					defer cancel()
+ 					host, _, err := net.SplitHostPort(addr)
+ 					if err != nil {
+ 						return nil, err
+@@ -221,6 +265,7 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
+ 					if !h2c {
+ 						conn = utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
+ 						if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
++							conn.Close()
+ 							return nil, err
+ 						}
+ 					}
+@@ -233,7 +278,7 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
+ 			}
+ 			client, _ = clientForECHDOH.LoadOrStore(serverKey, c)
+ 		}
+-		req, err := http.NewRequest("POST", server, bytes.NewReader(msg))
++		req, err := http.NewRequestWithContext(ctx, "POST", server, bytes.NewReader(msg))
+ 		if err != nil {
+ 			return nil, 0, err
+ 		}
+@@ -250,12 +295,15 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
+ 			return nil, 0, err
+ 		}
+ 		defer resp.Body.Close()
+-		respBody, err := io.ReadAll(resp.Body)
++		if resp.StatusCode != http.StatusOK {
++			return nil, 0, errors.New("query failed with response code:", resp.StatusCode)
++		}
++		respBody, err := io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize+1))
+ 		if err != nil {
+ 			return nil, 0, err
+ 		}
+-		if resp.StatusCode != http.StatusOK {
+-			return nil, 0, errors.New("query failed with response code:", resp.StatusCode)
++		if len(respBody) > dns.MaxMsgSize {
++			return nil, 0, errors.New("oversized ECH DNS response")
+ 		}
+ 		dnsResolve = respBody
+ 	} else if strings.HasPrefix(server, "udp://") { // for classic udp dns server
+@@ -271,7 +319,7 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
+ 		if err != nil {
+ 			return nil, 0, errors.New("failed to parse udp dns server ", udpServerURL.Host, " for ECH: ", err)
+ 		}
+-		dnsTimeoutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		dnsTimeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+ 		defer cancel()
+ 		// use xray's internet.DialSystem as mentioned above
+ 		conn, err := internet.DialSystem(dnsTimeoutCtx, dest, sockopt)
+@@ -288,23 +336,29 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
+ 		if err != nil {
+ 			return nil, 0, err
+ 		}
+-		conn.Write(msg)
+-		udpResponse := make([]byte, 512)
+-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+-		_, err = conn.Read(udpResponse)
++		stop := context.AfterFunc(dnsTimeoutCtx, func() { conn.Close() })
++		defer stop()
++		if _, err := conn.Write(msg); err != nil {
++			return nil, 0, err
++		}
++		udpResponse := make([]byte, 4096)
++		n, err := conn.Read(udpResponse)
+ 		if err != nil {
+ 			return nil, 0, err
+ 		}
+-		dnsResolve = udpResponse
++		dnsResolve = udpResponse[:n]
+ 	}
+ 	respMsg := new(dns.Msg)
+ 	err := respMsg.Unpack(dnsResolve)
+ 	if err != nil {
+ 		return nil, 0, errors.New("failed to unpack dns response for ECH: ", err)
+ 	}
++	if !respMsg.Response || respMsg.Id != m.Id || respMsg.Truncated || respMsg.Rcode != dns.RcodeSuccess {
++		return nil, 0, errors.New("invalid ECH DNS response")
++	}
+ 	if len(respMsg.Answer) > 0 {
+ 		for _, answer := range respMsg.Answer {
+-			if https, ok := answer.(*dns.HTTPS); ok && https.Hdr.Name == dns.Fqdn(domain) {
++			if https, ok := answer.(*dns.HTTPS); ok && strings.EqualFold(https.Hdr.Name, dns.Fqdn(domain)) {
+ 				for _, v := range https.Value {
+ 					if echConfig, ok := v.(*dns.SVCBECHConfig); ok {
+ 						errors.LogDebug(context.Background(), "Get ECH config:", echConfig.String(), " TTL:", respMsg.Answer[0].Header().Ttl)
+diff --git a/transport/internet/tls/edgepilot_runtime_test.go b/transport/internet/tls/edgepilot_runtime_test.go
+new file mode 100644
+index 0000000..981c3de
+--- /dev/null
++++ b/transport/internet/tls/edgepilot_runtime_test.go
+@@ -0,0 +1,43 @@
++package tls
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestEdgePilotECHWaiterCanCancel(t *testing.T) {
++	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	server := "udp://" + conn.LocalAddr().String()
++	leader, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	done := make(chan error, 1)
++	go func() {
++		_, err := queryRecord(leader, "fixture.example", server, nil)
++		done <- err
++	}()
++	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++	if _, _, err := conn.ReadFrom(make([]byte, 512)); err != nil {
++		t.Fatal(err)
++	}
++	waiter, stop := context.WithTimeout(t.Context(), 30*time.Millisecond)
++	defer stop()
++	if _, err := queryRecord(waiter, "fixture.example", server, nil); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("waiter: %v", err)
++	}
++	cancel()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("canceled lookup succeeded")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("UDP lookup did not stop")
++	}
++}

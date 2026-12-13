@@ -89,7 +89,7 @@ jobs:
           unzip -q upstream.zip
           mv "Xray-core-$XRAY_COMMIT" upstream
           git -C upstream init -q
-          for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch; do
+          for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch -runtime.patch; do
             git -C upstream apply --whitespace=error "$patch_dir/$version$suffix"
           done
           printf 'release=%s\n' "$release" >> "$GITHUB_OUTPUT"
@@ -124,6 +124,8 @@ jobs:
           set -euo pipefail
           go test -pgo=off ./app/dispatcher ./app/proxyman/outbound ./app/router ./app/router/command \
             ./app/stats/command ./app/observatory/burst ./app/observatory/command ./infra/conf
+          go test -pgo=off -run 'TestEdgePilot|Test_ListenXHAndDial$|Test(MaxConnections|GetExistingXmuxClient|CMaxReuseTimes)' \
+            ./app/proxyman/outbound ./transport/internet/splithttp ./transport/internet/tls
           mkdir -p "$GITHUB_WORKSPACE/package"
           binary="$GITHUB_WORKSPACE/package/xray"
           build="$XRAY_COMMIT-edgepilot"

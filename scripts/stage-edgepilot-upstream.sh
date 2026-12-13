@@ -38,7 +38,7 @@ elif [[ "$source_release" == "$release" ]]; then
 fi
 
 mkdir -p "$output"
-for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch; do
+for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch -runtime.patch; do
   cp "$source_dir/$source_base$suffix" "$output/$release$suffix"
 done
 cat > "$output/sources.env" <<EOF
