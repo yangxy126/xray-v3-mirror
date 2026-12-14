@@ -133,8 +133,13 @@ jobs:
             build="$build-r$XRAY_REVISION"
           fi
           GOOS=linux GOARCH=amd64 go build -pgo=off -trimpath -buildvcs=false \
-            -ldflags="-X github.com/xtls/xray-core/core.build=$build" \
+            -ldflags="-s -w -X github.com/xtls/xray-core/core.build=$build" \
             -o "$binary" ./main
+          readelf -SW "$binary" > xray-sections.txt
+          if grep -Eq '[[:space:]]\.(symtab|(z)?debug_[^[:space:]]*)[[:space:]]' xray-sections.txt; then
+            echo "::error::Release binary still contains symbols or debug sections"
+            exit 1
+          fi
           go version -m "$binary" > build-info.txt
           grep -Eq 'GOAMD64=v3$' build-info.txt
           version_output="$("$binary" version)"
@@ -144,6 +149,7 @@ jobs:
           grep -aFq 'edgepilot:business-sessions:v1' "$binary"
           grep -aFq 'fallbackDestinations' "$binary"
           grep -Fxq 'EdgePilot readback v1' <<< "$version_output"
+          grep -Fxq 'EdgePilot dual ingress v1' <<< "$version_output"
           grep -aFq 'GetEdgePilotRules' "$binary"
           grep -aFq 'GetEdgePilotBurstStatus' "$binary"
           grep -aFq 'completed_unix_nano' "$binary"
@@ -222,4 +228,4 @@ jobs:
           gh release create "$tag" "dist/$asset" "dist/$asset.sha256" dist/xray-release.json \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
             --title "EdgePilot Xray $XRAY_RELEASE (Linux amd64 v3)" \
-            --notes "Xray-core ${XRAY_RELEASE#v} with EdgePilot business-session drain, Burst probes, and native readback v1. See xray-release.json for source commits."
+            --notes "Xray-core ${XRAY_RELEASE#v} with EdgePilot business-session drain, Burst probes, native readback v1, and dual ingress. See xray-release.json for source commits."
