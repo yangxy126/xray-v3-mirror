@@ -1,0 +1,629 @@
+diff --git a/app/observatory/burst/config.pb.go b/app/observatory/burst/config.pb.go
+index 609dc95..90c0b93 100644
+--- a/app/observatory/burst/config.pb.go
++++ b/app/observatory/burst/config.pb.go
+@@ -88,9 +88,11 @@ type HealthPingConfig struct {
+ 	// ping timeout, int64 values of time.Duration
+ 	Timeout int64 `protobuf:"varint,5,opt,name=timeout,proto3" json:"timeout,omitempty"`
+ 	// http method to make request
+-	HttpMethod    string `protobuf:"bytes,6,opt,name=httpMethod,proto3" json:"httpMethod,omitempty"`
+-	unknownFields protoimpl.UnknownFields
+-	sizeCache     protoimpl.SizeCache
++	HttpMethod string `protobuf:"bytes,6,opt,name=httpMethod,proto3" json:"httpMethod,omitempty"`
++	// Optional independent HTTPS destinations checked after primary failure.
++	FallbackDestinations []string `protobuf:"bytes,7,rep,name=fallback_destinations,json=fallbackDestinations,proto3" json:"fallback_destinations,omitempty"`
++	unknownFields        protoimpl.UnknownFields
++	sizeCache            protoimpl.SizeCache
+ }
+ 
+ func (x *HealthPingConfig) Reset() {
+@@ -165,6 +167,13 @@ func (x *HealthPingConfig) GetHttpMethod() string {
+ 	return ""
+ }
+ 
++func (x *HealthPingConfig) GetFallbackDestinations() []string {
++	if x != nil {
++		return x.FallbackDestinations
++	}
++	return nil
++}
++
+ var File_app_observatory_burst_config_proto protoreflect.FileDescriptor
+ 
+ const file_app_observatory_burst_config_proto_rawDesc = "" +
+@@ -173,7 +182,7 @@ const file_app_observatory_burst_config_proto_rawDesc = "" +
+ 	"\x06Config\x12)\n" +
+ 	"\x10subject_selector\x18\x02 \x03(\tR\x0fsubjectSelector\x12R\n" +
+ 	"\vping_config\x18\x03 \x01(\v21.xray.core.app.observatory.burst.HealthPingConfigR\n" +
+-	"pingConfig\"\xd4\x01\n" +
++	"pingConfig\"\x89\x02\n" +
+ 	"\x10HealthPingConfig\x12 \n" +
+ 	"\vdestination\x18\x01 \x01(\tR\vdestination\x12\"\n" +
+ 	"\fconnectivity\x18\x02 \x01(\tR\fconnectivity\x12\x1a\n" +
+@@ -182,7 +191,8 @@ const file_app_observatory_burst_config_proto_rawDesc = "" +
+ 	"\atimeout\x18\x05 \x01(\x03R\atimeout\x12\x1e\n" +
+ 	"\n" +
+ 	"httpMethod\x18\x06 \x01(\tR\n" +
+-	"httpMethodBp\n" +
++	"httpMethod\x123\n" +
++	"\x15fallback_destinations\x18\a \x03(\tR\x14fallbackDestinationsBp\n" +
+ 	"\x1ecom.xray.app.observatory.burstP\x01Z/github.com/xtls/xray-core/app/observatory/burst\xaa\x02\x1aXray.App.Observatory.Burstb\x06proto3"
+ 
+ var (
+diff --git a/app/observatory/burst/config.proto b/app/observatory/burst/config.proto
+index a60978d..e002669 100644
+--- a/app/observatory/burst/config.proto
++++ b/app/observatory/burst/config.proto
+@@ -28,5 +28,7 @@ message HealthPingConfig {
+   int64 timeout = 5;
+   // http method to make request
+   string httpMethod = 6;
++  // Optional independent HTTPS destinations checked after primary failure.
++  repeated string fallback_destinations = 7;
+ 
+ }
+diff --git a/app/observatory/burst/fallback.go b/app/observatory/burst/fallback.go
+new file mode 100644
+index 0000000..6493029
+--- /dev/null
++++ b/app/observatory/burst/fallback.go
+@@ -0,0 +1,44 @@
++package burst
++
++import (
++	"context"
++	"time"
++)
++
++type targetMeasure func(context.Context, string, bool) (time.Duration, error)
++
++// The normal path costs one request. After a failed primary, start both
++// fallbacks concurrently, recording only one RTT/failure per sample. The
++// caller supplies the same tagged outbound for every request.
++func measureWithFallbacks(ctx context.Context, primary string, fallbacks []string, measure targetMeasure) (time.Duration, error) {
++	rtt, primaryErr := measure(ctx, primary, len(fallbacks) != 0)
++	if primaryErr == nil || len(fallbacks) == 0 {
++		return rtt, primaryErr
++	}
++	if err := ctx.Err(); err != nil {
++		return rttFailed, err
++	}
++	probes, cancel := context.WithCancel(ctx)
++	defer cancel()
++	results := make(chan time.Duration, len(fallbacks))
++	for _, target := range fallbacks {
++		go func() {
++			delay, err := measure(probes, target, true)
++			if err != nil {
++				delay = rttFailed
++			}
++			results <- delay
++		}()
++	}
++	for range fallbacks {
++		select {
++		case <-ctx.Done():
++			return rttFailed, ctx.Err()
++		case delay := <-results:
++			if delay > 0 && delay != rttFailed {
++				return delay, nil
++			}
++		}
++	}
++	return rttFailed, primaryErr
++}
+diff --git a/app/observatory/burst/fallback_test.go b/app/observatory/burst/fallback_test.go
+new file mode 100644
+index 0000000..83ced34
+--- /dev/null
++++ b/app/observatory/burst/fallback_test.go
+@@ -0,0 +1,166 @@
++package burst
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport/internet/tagged"
++)
++
++func TestMeasureWithFallbacks(t *testing.T) {
++	unavailable := errors.New("unreachable")
++	for _, tt := range []struct {
++		name            string
++		primary, backup bool
++		wantCalls       bool
++		wantDelay       time.Duration
++	}{
++		{"primary success skips backups", true, true, false, 9 * time.Millisecond},
++		{"one backup preserves the outbound", false, true, true, 3 * time.Millisecond},
++		{"all fail produces one failure", false, false, true, rttFailed},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++			defer cancel()
++			var calls atomic.Int32
++			got, err := measureWithFallbacks(ctx, "primary", []string{"first", "second"}, func(ctx context.Context, target string, strict bool) (time.Duration, error) {
++				switch target {
++				case "primary":
++					if tt.primary {
++						return 9 * time.Millisecond, nil
++					}
++				case "first", "second":
++					calls.Add(1)
++					if tt.backup && target == "second" {
++						return 3 * time.Millisecond, nil
++					}
++				}
++				return rttFailed, unavailable
++			})
++			if got != tt.wantDelay || (err != nil) != (tt.wantDelay == rttFailed) {
++				t.Fatalf("delay=%v err=%v, want %v", got, err, tt.wantDelay)
++			}
++			if (calls.Load() > 0) != tt.wantCalls {
++				t.Fatalf("fallback requests: %v", calls.Load())
++			}
++		})
++	}
++}
++
++func TestFallbackSamplingWindow(t *testing.T) {
++	settings := HealthPingSettings{Timeout: 3 * time.Second}
++	const period = 30 * time.Second
++	if got := settings.samplingWindow(period); got != period {
++		t.Fatalf("legacy window changed: %v", got)
++	}
++	settings.FallbackDestinations = []string{"https://backup.example/test"}
++	if got := settings.samplingWindow(period); got <= 0 || got+2*settings.Timeout >= period {
++		t.Fatalf("fallbacks have insufficient time: %v", got)
++	}
++	settings.Connectivity = "https://control.example/test"
++	if got := settings.samplingWindow(period); got <= 0 || got+3*settings.Timeout >= period {
++		t.Fatalf("connectivity check has insufficient time: %v", got)
++	}
++	if got := settings.samplingWindow(0); got != 0 {
++		t.Fatalf("one-time check delayed: %v", got)
++	}
++}
++
++func TestFallbackSuccessCancelsOtherTarget(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	started, stopped := make(chan struct{}), make(chan struct{})
++	got, err := measureWithFallbacks(ctx, "primary", []string{"slow", "fast"}, func(ctx context.Context, target string, _ bool) (time.Duration, error) {
++		switch target {
++		case "slow":
++			close(started)
++			<-ctx.Done()
++			close(stopped)
++			return rttFailed, ctx.Err()
++		case "fast":
++			<-started
++			return time.Millisecond, nil
++		default:
++			return rttFailed, errors.New("primary failed")
++		}
++	})
++	if err != nil || got != time.Millisecond {
++		t.Fatalf("fast fallback did not recover sample: %v %v", got, err)
++	}
++	select {
++	case <-stopped:
++	case <-ctx.Done():
++		t.Fatal("slow request did not cancel")
++	}
++}
++
++func TestStrictHealthResponse(t *testing.T) {
++	for _, code := range []int{http.StatusOK, http.StatusNoContent, http.StatusFound, http.StatusForbidden, http.StatusServiceUnavailable} {
++		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++			w.WriteHeader(code)
++		}))
++		ping := pingClient{server.URL, server.Client()}
++		_, err := ping.measureDelay(context.Background(), http.MethodHead, true)
++		server.Close()
++		if (err == nil) != (code == http.StatusOK || code == http.StatusNoContent) {
++			t.Errorf("HTTP %d: %v", code, err)
++		}
++	}
++}
++
++func TestFallbacksUseSameTaggedOutbound(t *testing.T) {
++	const wantTag = "fixture-outbound"
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodHead {
++			t.Errorf("unexpected probe method %s", r.Method)
++		}
++		switch r.URL.Path {
++		case "/primary":
++			w.WriteHeader(http.StatusServiceUnavailable)
++		case "/backup":
++			w.WriteHeader(http.StatusNoContent)
++		default:
++			t.Errorf("unexpected path %s", r.URL.Path)
++			w.WriteHeader(http.StatusNotFound)
++		}
++	}))
++	defer server.Close()
++	previous := tagged.Dialer
++	dials := make(chan string, 6)
++	tagged.Dialer = func(ctx context.Context, _ routing.Dispatcher, _ xnet.Destination, tag string) (xnet.Conn, error) {
++		dials <- tag
++		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
++	}
++	defer func() { tagged.Dialer = previous }()
++
++	client := newHTTPClient(nil, wantTag, time.Second)
++	tr := client.Transport.(*http.Transport)
++	tr.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
++	measure := func(ctx context.Context, target string, strict bool) (time.Duration, error) {
++		probe := pingClient{target, client}
++		return probe.measureDelay(ctx, http.MethodHead, strict)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	if _, err := measureWithFallbacks(ctx, server.URL+"/primary", []string{server.URL + "/backup"}, measure); err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 2; i++ {
++		select {
++		case got := <-dials:
++			if got != wantTag {
++				t.Fatalf("health check bypassed outbound: %q", got)
++			}
++		case <-ctx.Done():
++			t.Fatal("both primary and successful fallback must dial the outbound")
++		}
++	}
++}
+diff --git a/app/observatory/burst/healthping.go b/app/observatory/burst/healthping.go
+index b5cc021..2357f32 100644
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -15,12 +15,13 @@ import (
+ 
+ // HealthPingSettings holds settings for health Checker
+ type HealthPingSettings struct {
+-	Destination   string        `json:"destination"`
+-	Connectivity  string        `json:"connectivity"`
+-	Interval      time.Duration `json:"interval"`
+-	SamplingCount int           `json:"sampling"`
+-	Timeout       time.Duration `json:"timeout"`
+-	HttpMethod    string        `json:"httpMethod"`
++	Destination          string        `json:"destination"`
++	FallbackDestinations []string      `json:"fallbackDestinations,omitempty"`
++	Connectivity         string        `json:"connectivity"`
++	Interval             time.Duration `json:"interval"`
++	SamplingCount        int           `json:"sampling"`
++	Timeout              time.Duration `json:"timeout"`
++	HttpMethod           string        `json:"httpMethod"`
+ }
+ 
+ // HealthPing is the health checker for balancers
+@@ -49,12 +50,13 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
+ 		}
+ 
+ 		settings = &HealthPingSettings{
+-			Connectivity:  strings.TrimSpace(config.Connectivity),
+-			Destination:   strings.TrimSpace(config.Destination),
+-			Interval:      time.Duration(config.Interval),
+-			SamplingCount: int(config.SamplingCount),
+-			Timeout:       time.Duration(config.Timeout),
+-			HttpMethod:    httpMethod,
++			Connectivity:         strings.TrimSpace(config.Connectivity),
++			Destination:          strings.TrimSpace(config.Destination),
++			FallbackDestinations: append([]string(nil), config.FallbackDestinations...),
++			Interval:             time.Duration(config.Interval),
++			SamplingCount:        int(config.SamplingCount),
++			Timeout:              time.Duration(config.Timeout),
++			HttpMethod:           httpMethod,
+ 		}
+ 	}
+ 	if settings.Destination == "" {
+@@ -169,23 +171,26 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 	}
+ 	ch := make(chan *rtt, count)
+ 	timers := make([]*time.Timer, 0, count)
++	window := h.Settings.samplingWindow(duration)
+ 	for _, tag := range tags {
+ 		handler := tag
+-		client := newPingClient(
+-			h.ctx,
+-			h.dispatcher,
+-			h.Settings.Destination,
+-			h.Settings.Timeout,
+-			handler,
+-		)
++		client := newHTTPClient(h.dispatcher, handler, h.Settings.Timeout)
+ 		for i := 0; i < rounds; i++ {
+ 			delay := time.Duration(0)
+-			if duration > 0 {
+-				delay = time.Duration(dice.RollInt63n(int64(duration)))
++			if window > 0 {
++				delay = time.Duration(dice.RollInt63n(int64(window)))
+ 			}
+ 			timers = append(timers, time.AfterFunc(delay, func() {
+ 				errors.LogDebug(h.ctx, "checking ", handler)
+-				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
++				delay, err := measureWithFallbacks(ctx, h.Settings.Destination, h.Settings.FallbackDestinations,
++					func(ctx context.Context, target string, strict bool) (time.Duration, error) {
++						ping := pingClient{destination: target, httpClient: client}
++						return ping.measureDelay(ctx, h.Settings.HttpMethod, strict)
++					})
++				if ctx.Err() != nil {
++					ch <- &rtt{handler: handler}
++					return
++				}
+ 				if err == nil {
+ 					ch <- &rtt{
+ 						handler: handler,
+@@ -193,7 +198,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 					}
+ 					return
+ 				}
+-				if !h.checkConnectivity() {
++				if !h.checkConnectivity(ctx) {
+ 					errors.LogWarning(h.ctx, "network is down")
+ 					ch <- &rtt{
+ 						handler: handler,
+@@ -217,7 +222,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 	for i := 0; i < count; i++ {
+ 		select {
+ 		case rtt := <-ch:
+-			if rtt.value > 0 {
++			if ctx.Err() == nil && rtt.value > 0 {
+ 				// should not put results when network is down
+ 				h.PutResult(rtt.handler, rtt.value)
+ 			}
+@@ -230,6 +235,20 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 	}
+ }
+ 
++// Leave time before the next scheduled round cancels this one. Primary
++// and parallel fallbacks each get a full attempt; the optional direct
++// connectivity check can require one further attempt.
++func (s *HealthPingSettings) samplingWindow(period time.Duration) time.Duration {
++	if len(s.FallbackDestinations) == 0 {
++		return period
++	}
++	budget := 2 * s.Timeout
++	if s.Connectivity != "" {
++		budget += s.Timeout
++	}
++	return max(0, period-budget-100*time.Millisecond)
++}
++
+ // PutResult put a ping rtt to results
+ func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
+ 	h.access.Lock()
+@@ -271,7 +290,7 @@ func (h *HealthPing) Cleanup(tags []string) {
+ 
+ // checkConnectivity checks the network connectivity, it returns
+ // true if network is good or "connectivity check url" not set
+-func (h *HealthPing) checkConnectivity() bool {
++func (h *HealthPing) checkConnectivity(ctx context.Context) bool {
+ 	if h.Settings.Connectivity == "" {
+ 		return true
+ 	}
+@@ -279,7 +298,7 @@ func (h *HealthPing) checkConnectivity() bool {
+ 		h.Settings.Connectivity,
+ 		h.Settings.Timeout,
+ 	)
+-	if _, err := tester.MeasureDelay(h.Settings.HttpMethod); err != nil {
++	if _, err := tester.measureDelay(ctx, h.Settings.HttpMethod, false); err != nil {
+ 		return false
+ 	}
+ 	return true
+diff --git a/app/observatory/burst/ping.go b/app/observatory/burst/ping.go
+index 2755ec5..760d7cd 100644
+--- a/app/observatory/burst/ping.go
++++ b/app/observatory/burst/ping.go
+@@ -2,6 +2,7 @@ package burst
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"time"
+@@ -17,13 +18,6 @@ type pingClient struct {
+ 	httpClient  *http.Client
+ }
+ 
+-func newPingClient(ctx context.Context, dispatcher routing.Dispatcher, destination string, timeout time.Duration, handler string) *pingClient {
+-	return &pingClient{
+-		destination: destination,
+-		httpClient:  newHTTPClient(ctx, dispatcher, handler, timeout),
+-	}
+-}
+-
+ func newDirectPingClient(destination string, timeout time.Duration) *pingClient {
+ 	return &pingClient{
+ 		destination: destination,
+@@ -31,7 +25,7 @@ func newDirectPingClient(destination string, timeout time.Duration) *pingClient
+ 	}
+ }
+ 
+-func newHTTPClient(ctxv context.Context, dispatcher routing.Dispatcher, handler string, timeout time.Duration) *http.Client {
++func newHTTPClient(dispatcher routing.Dispatcher, handler string, timeout time.Duration) *http.Client {
+ 	tr := &http.Transport{
+ 		DisableKeepAlives: true,
+ 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+@@ -39,7 +33,7 @@ func newHTTPClient(ctxv context.Context, dispatcher routing.Dispatcher, handler
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			return tagged.Dialer(ctxv, dispatcher, dest, handler)
++			return tagged.Dialer(ctx, dispatcher, dest, handler)
+ 		},
+ 	}
+ 	return &http.Client{
+@@ -52,13 +46,13 @@ func newHTTPClient(ctxv context.Context, dispatcher routing.Dispatcher, handler
+ 	}
+ }
+ 
+-// MeasureDelay returns the delay time of the request to dest
+-func (s *pingClient) MeasureDelay(httpMethod string) (time.Duration, error) {
++// measureDelay returns the actual RTT of a single target, excluding other attempts.
++func (s *pingClient) measureDelay(ctx context.Context, httpMethod string, strict bool) (time.Duration, error) {
+ 	if s.httpClient == nil {
+ 		panic("pingClient not initialized")
+ 	}
+ 
+-	req, err := http.NewRequest(httpMethod, s.destination, nil)
++	req, err := http.NewRequestWithContext(ctx, httpMethod, s.destination, nil)
+ 	if err != nil {
+ 		return rttFailed, err
+ 	}
+@@ -69,13 +63,15 @@ func (s *pingClient) MeasureDelay(httpMethod string) (time.Duration, error) {
+ 	if err != nil {
+ 		return rttFailed, err
+ 	}
++	defer resp.Body.Close()
++	if strict && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
++		return rttFailed, fmt.Errorf("unexpected health response HTTP %d", resp.StatusCode)
++	}
+ 	if httpMethod == http.MethodGet {
+ 		_, err = io.Copy(io.Discard, resp.Body)
+ 		if err != nil {
+ 			return rttFailed, err
+ 		}
+ 	}
+-	resp.Body.Close()
+-
+ 	return time.Since(start), nil
+ }
+diff --git a/infra/conf/observatory_fallback_test.go b/infra/conf/observatory_fallback_test.go
+new file mode 100644
+index 0000000..6a557eb
+--- /dev/null
++++ b/infra/conf/observatory_fallback_test.go
+@@ -0,0 +1,44 @@
++package conf
++
++import (
++	"encoding/json"
++	"slices"
++	"testing"
++
++	"github.com/xtls/xray-core/app/observatory/burst"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestBurstFallbackConfig(t *testing.T) {
++	primary := "https://primary.example/health"
++	fallbacks := []string{"https://backup-one.example/check", "https://backup-two.example/check"}
++	raw, err := json.Marshal(map[string]any{"destination": primary, "fallbackDestinations": fallbacks})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var settings HealthCheckSettings
++	if err := json.Unmarshal(raw, &settings); err != nil {
++		t.Fatal(err)
++	}
++	msg, err := settings.Build()
++	if err != nil {
++		t.Fatal(err)
++	}
++	wire, err := proto.Marshal(msg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var decoded burst.HealthPingConfig
++	if err := proto.Unmarshal(wire, &decoded); err != nil {
++		t.Fatal(err)
++	}
++	if decoded.GetDestination() != primary || !slices.Equal(decoded.GetFallbackDestinations(), fallbacks) {
++		t.Fatalf("unexpected round trip: %v", &decoded)
++	}
++	for _, invalid := range [][]string{{"https://primary.example./other"}, {"http://example.net/test"},
++		{"https://user:password@example.net/test"}, append(slices.Clone(fallbacks), "https://third.example/check")} {
++		if _, err := (HealthCheckSettings{Destination: primary, FallbackDestinations: invalid}).Build(); err == nil {
++			t.Fatalf("invalid fallback config accepted: %v", invalid)
++		}
++	}
++}
+diff --git a/infra/conf/router_strategy.go b/infra/conf/router_strategy.go
+index f82a09b..0767a68 100644
+--- a/infra/conf/router_strategy.go
++++ b/infra/conf/router_strategy.go
+@@ -1,6 +1,8 @@
+ package conf
+ 
+ import (
++	"fmt"
++	"net/url"
+ 	"strings"
+ 
+ 	"google.golang.org/protobuf/proto"
+@@ -45,12 +47,13 @@ type strategyLeastLoadConfig struct {
+ 
+ // HealthCheckSettings holds settings for health Checker
+ type HealthCheckSettings struct {
+-	Destination   string            `json:"destination"`
+-	Connectivity  string            `json:"connectivity"`
+-	Interval      duration.Duration `json:"interval"`
+-	SamplingCount int               `json:"sampling"`
+-	Timeout       duration.Duration `json:"timeout"`
+-	HttpMethod    string            `json:"httpMethod"`
++	Destination          string            `json:"destination"`
++	FallbackDestinations []string          `json:"fallbackDestinations,omitempty"`
++	Connectivity         string            `json:"connectivity"`
++	Interval             duration.Duration `json:"interval"`
++	SamplingCount        int               `json:"sampling"`
++	Timeout              duration.Duration `json:"timeout"`
++	HttpMethod           string            `json:"httpMethod"`
+ }
+ 
+ func (h HealthCheckSettings) Build() (proto.Message, error) {
+@@ -60,13 +63,36 @@ func (h HealthCheckSettings) Build() (proto.Message, error) {
+ 	} else {
+ 		httpMethod = strings.TrimSpace(h.HttpMethod)
+ 	}
++	var fallbacks []string
++	if len(h.FallbackDestinations) > 0 {
++		if len(h.FallbackDestinations) > 2 {
++			return nil, fmt.Errorf("Burst supports at most two fallback destinations")
++		}
++		hosts := map[string]bool{}
++		for _, target := range append([]string{h.Destination}, h.FallbackDestinations...) {
++			target = strings.TrimSpace(target)
++			u, err := url.Parse(target)
++			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
++				return nil, fmt.Errorf("Burst fallback requires explicit HTTPS destinations")
++			}
++			host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
++			if hosts[host] {
++				return nil, fmt.Errorf("Burst destinations must use distinct hosts")
++			}
++			hosts[host] = true
++			if len(hosts) > 1 {
++				fallbacks = append(fallbacks, target)
++			}
++		}
++	}
+ 	return &burst.HealthPingConfig{
+-		Destination:   h.Destination,
+-		Connectivity:  h.Connectivity,
+-		Interval:      int64(h.Interval),
+-		Timeout:       int64(h.Timeout),
+-		SamplingCount: int32(h.SamplingCount),
+-		HttpMethod:    httpMethod,
++		Destination:          h.Destination,
++		FallbackDestinations: fallbacks,
++		Connectivity:         h.Connectivity,
++		Interval:             int64(h.Interval),
++		Timeout:              int64(h.Timeout),
++		SamplingCount:        int32(h.SamplingCount),
++		HttpMethod:           httpMethod,
+ 	}, nil
+ }
+ 

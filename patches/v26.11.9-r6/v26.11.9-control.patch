@@ -1,0 +1,763 @@
+diff --git a/app/edgepilot/command/control.go b/app/edgepilot/command/control.go
+new file mode 100644
+index 0000000..ea982a9
+--- /dev/null
++++ b/app/edgepilot/command/control.go
+@@ -0,0 +1,168 @@
++// Package command implements the optional EdgePilot loopback control service.
++package command
++
++import (
++	"context"
++	"encoding/json"
++	"regexp"
++	"sync"
++
++	"github.com/xtls/xray-core/app/commander"
++	pb "github.com/xtls/xray-core/app/edgepilot"
++	"github.com/xtls/xray-core/app/router"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/infra/conf"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++const maxConfig = 256 << 10
++
++var (
++	nodeTag  = regexp.MustCompile("^nf[.]node[.][0-9a-f]{64}$")
++	routeTag = regexp.MustCompile("^nf[.]route[.][0-9a-f]{64}$")
++	invalid  = status.Error(codes.InvalidArgument, "invalid EdgePilot configuration")
++)
++
++type service struct {
++	pb.UnimplementedControlServer
++	instance *core.Instance
++	manager  outbound.Manager
++	router   *router.Router
++	mu       sync.Mutex
++}
++
++func init() {
++	common.Must(common.RegisterConfig((*pb.Config)(nil), func(ctx context.Context, _ interface{}) (interface{}, error) {
++		return &service{instance: core.MustFromContext(ctx)}, nil
++	}))
++}
++
++func (s *service) Register(server *grpc.Server) {
++	common.Must(s.instance.RequireFeatures(func(om outbound.Manager, r routing.Router) {
++		s.manager = om
++		s.router, _ = r.(*router.Router)
++	}, false))
++	pb.RegisterControlServer(server, s)
++}
++
++func (s *service) ListOutboundTags(ctx context.Context, _ *pb.Empty) (*pb.OutboundTags, error) {
++	handlers := s.manager.ListHandlers(ctx)
++	result := &pb.OutboundTags{Tags: make([]string, 0, len(handlers))}
++	for _, h := range handlers {
++		if _, api := h.(*commander.Outbound); !api {
++			result.Tags = append(result.Tags, h.Tag())
++		}
++	}
++	return result, nil
++}
++
++// The CLI used to isolate config builder panics. Never return user config,
++// builder diagnostics or panic values over the API.
++func buildOutbound(raw []byte) (result *core.OutboundHandlerConfig) {
++	defer func() {
++		if recover() != nil {
++			result = nil
++		}
++	}()
++	var cfg conf.OutboundDetourConfig
++	if len(raw) > maxConfig+1024 || json.Unmarshal(raw, &cfg) != nil || cfg.Protocol != "vless" || !nodeTag.MatchString(cfg.Tag) {
++		return nil
++	}
++	built, err := cfg.Build()
++	if err != nil {
++		return nil
++	}
++	return built
++}
++
++func (s *service) AddOutbound(ctx context.Context, req *pb.ManagedJSON) (*pb.Empty, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	out := buildOutbound(req.GetJson())
++	if out == nil {
++		return nil, invalid
++	}
++	if s.manager.GetHandler(out.Tag) != nil {
++		return nil, status.Error(codes.AlreadyExists, "outbound already exists")
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if err := core.AddOutboundHandler(s.instance, out); err != nil {
++		return nil, status.Error(codes.FailedPrecondition, "cannot add outbound")
++	}
++	return &pb.Empty{}, nil
++}
++
++func buildRouting(raw []byte) (result *router.Config) {
++	defer func() {
++		if recover() != nil {
++			result = nil
++		}
++	}()
++	var envelope struct{ Routing *conf.RouterConfig }
++	if len(raw) > maxConfig || json.Unmarshal(raw, &envelope) != nil || envelope.Routing == nil {
++		return nil
++	}
++	cfg := envelope.Routing
++	if len(cfg.RuleList) != 2 || len(cfg.Balancers) > 1 || cfg.Script != "" || cfg.DomainStrategy == nil || *cfg.DomainStrategy != "AsIs" {
++		return nil
++	}
++	built, err := cfg.Build()
++	if err != nil {
++		return nil
++	}
++	block, route := built.Rule[0], built.Rule[1]
++	if block.GetRuleTag() != "nf.private" || block.GetTag() != "nf.block" || !routeTag.MatchString(route.GetRuleTag()) ||
++		block.GetWebhook() != nil || route.GetWebhook() != nil || len(route.GetInboundTag()) == 0 {
++		return nil
++	}
++	for _, tag := range route.GetInboundTag() {
++		if tag != "nf.passwall" && tag != "nf.tunnel" {
++			return nil
++		}
++	}
++	if len(built.BalancingRule) == 0 {
++		if route.GetTag() != "nf.block" {
++			return nil
++		}
++	} else {
++		b := built.BalancingRule[0]
++		if b.Tag != "nf.leastload" || route.GetBalancingTag() != b.Tag || b.FallbackTag != "nf.block" || b.Strategy != "leastload" {
++			return nil
++		}
++		for _, tag := range b.OutboundSelector {
++			if !nodeTag.MatchString(tag) {
++				return nil
++			}
++		}
++	}
++	return built
++}
++
++func (s *service) ReplaceRouting(ctx context.Context, req *pb.ManagedJSON) (*pb.Empty, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	cfg := buildRouting(req.GetJson())
++	if cfg == nil {
++		return nil, invalid
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if s.router == nil || s.router.ReloadRules(cfg, false) != nil {
++		return nil, status.Error(codes.FailedPrecondition, "cannot replace routing")
++	}
++	return &pb.Empty{}, nil
++}
+diff --git a/app/edgepilot/command/control_test.go b/app/edgepilot/command/control_test.go
+new file mode 100644
+index 0000000..227a3bc
+--- /dev/null
++++ b/app/edgepilot/command/control_test.go
+@@ -0,0 +1,41 @@
++package command
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	pb "github.com/xtls/xray-core/app/edgepilot"
++	"github.com/xtls/xray-core/infra/conf"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++func TestEdgePilotControlBounds(t *testing.T) {
++	for _, addr := range []string{"", "0.0.0.0:8080", "127.0.0.1:0", "192.0.2.1:8080"} {
++		c := conf.APIConfig{Tag: "nf.api", Listen: addr, Services: []string{"EdgePilotControl"}}
++		if _, err := c.Build(); err == nil {
++			t.Errorf("accepted %q", addr)
++		}
++	}
++	s := new(service)
++	for _, data := range []string{
++		"secret", strings.Repeat("x", maxConfig+1025),
++		`{"tag":"nf.block","protocol":"blackhole"}`,
++		`{"tag":"nf.node.` + strings.Repeat("a", 64) + `","protocol":"vless","settings":{"vnext":[null]}}`,
++		`{"routing":{"script":"secret"}}`,
++		`{"routing":{"rules":[{},{}],"domainStrategy":"AsIs","balancers":[null]}}`,
++	} {
++		msg := &pb.ManagedJSON{Json: []byte(data)}
++		for _, write := range []func(context.Context, *pb.ManagedJSON) (*pb.Empty, error){s.AddOutbound, s.ReplaceRouting} {
++			if _, err := write(t.Context(), msg); status.Code(err) != codes.InvalidArgument || strings.Contains(err.Error(), "secret") {
++				t.Fatalf("bad payload: %v", err)
++			}
++			ctx, cancel := context.WithCancel(t.Context())
++			cancel()
++			if _, err := write(ctx, msg); err != context.Canceled {
++				t.Fatalf("canceled request: %v", err)
++			}
++		}
++	}
++}
+diff --git a/app/edgepilot/control.pb.go b/app/edgepilot/control.pb.go
+new file mode 100644
+index 0000000..7679feb
+--- /dev/null
++++ b/app/edgepilot/control.pb.go
+@@ -0,0 +1,255 @@
++// Code generated by protoc-gen-go. DO NOT EDIT.
++// versions:
++// 	protoc-gen-go v1.36.12
++// 	protoc        (unknown)
++// source: app/edgepilot/control.proto
++
++package edgepilot
++
++import (
++	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
++	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
++	reflect "reflect"
++	sync "sync"
++	unsafe "unsafe"
++)
++
++const (
++	// Verify that this generated code is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(20 - protoimpl.MinVersion)
++	// Verify that runtime/protoimpl is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
++)
++
++type Config struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *Config) Reset() {
++	*x = Config{}
++	mi := &file_app_edgepilot_control_proto_msgTypes[0]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *Config) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*Config) ProtoMessage() {}
++
++func (x *Config) ProtoReflect() protoreflect.Message {
++	mi := &file_app_edgepilot_control_proto_msgTypes[0]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use Config.ProtoReflect.Descriptor instead.
++func (*Config) Descriptor() ([]byte, []int) {
++	return file_app_edgepilot_control_proto_rawDescGZIP(), []int{0}
++}
++
++type Empty struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *Empty) Reset() {
++	*x = Empty{}
++	mi := &file_app_edgepilot_control_proto_msgTypes[1]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *Empty) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*Empty) ProtoMessage() {}
++
++func (x *Empty) ProtoReflect() protoreflect.Message {
++	mi := &file_app_edgepilot_control_proto_msgTypes[1]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use Empty.ProtoReflect.Descriptor instead.
++func (*Empty) Descriptor() ([]byte, []int) {
++	return file_app_edgepilot_control_proto_rawDescGZIP(), []int{1}
++}
++
++type OutboundTags struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Tags          []string               `protobuf:"bytes,1,rep,name=tags,proto3" json:"tags,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *OutboundTags) Reset() {
++	*x = OutboundTags{}
++	mi := &file_app_edgepilot_control_proto_msgTypes[2]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *OutboundTags) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*OutboundTags) ProtoMessage() {}
++
++func (x *OutboundTags) ProtoReflect() protoreflect.Message {
++	mi := &file_app_edgepilot_control_proto_msgTypes[2]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use OutboundTags.ProtoReflect.Descriptor instead.
++func (*OutboundTags) Descriptor() ([]byte, []int) {
++	return file_app_edgepilot_control_proto_rawDescGZIP(), []int{2}
++}
++
++func (x *OutboundTags) GetTags() []string {
++	if x != nil {
++		return x.Tags
++	}
++	return nil
++}
++
++type ManagedJSON struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Json          []byte                 `protobuf:"bytes,1,opt,name=json,proto3" json:"json,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *ManagedJSON) Reset() {
++	*x = ManagedJSON{}
++	mi := &file_app_edgepilot_control_proto_msgTypes[3]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *ManagedJSON) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*ManagedJSON) ProtoMessage() {}
++
++func (x *ManagedJSON) ProtoReflect() protoreflect.Message {
++	mi := &file_app_edgepilot_control_proto_msgTypes[3]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use ManagedJSON.ProtoReflect.Descriptor instead.
++func (*ManagedJSON) Descriptor() ([]byte, []int) {
++	return file_app_edgepilot_control_proto_rawDescGZIP(), []int{3}
++}
++
++func (x *ManagedJSON) GetJson() []byte {
++	if x != nil {
++		return x.Json
++	}
++	return nil
++}
++
++var File_app_edgepilot_control_proto protoreflect.FileDescriptor
++
++const file_app_edgepilot_control_proto_rawDesc = "" +
++	"\n" +
++	"\x1bapp/edgepilot/control.proto\x12\x15xray.app.edgepilot.v1\"\b\n" +
++	"\x06Config\"\a\n" +
++	"\x05Empty\"\"\n" +
++	"\fOutboundTags\x12\x12\n" +
++	"\x04tags\x18\x01 \x03(\tR\x04tags\"!\n" +
++	"\vManagedJSON\x12\x12\n" +
++	"\x04json\x18\x01 \x01(\fR\x04json2\x85\x02\n" +
++	"\aControl\x12U\n" +
++	"\x10ListOutboundTags\x12\x1c.xray.app.edgepilot.v1.Empty\x1a#.xray.app.edgepilot.v1.OutboundTags\x12O\n" +
++	"\vAddOutbound\x12\".xray.app.edgepilot.v1.ManagedJSON\x1a\x1c.xray.app.edgepilot.v1.Empty\x12R\n" +
++	"\x0eReplaceRouting\x12\".xray.app.edgepilot.v1.ManagedJSON\x1a\x1c.xray.app.edgepilot.v1.EmptyB)Z'github.com/xtls/xray-core/app/edgepilotb\x06proto3"
++
++var (
++	file_app_edgepilot_control_proto_rawDescOnce sync.Once
++	file_app_edgepilot_control_proto_rawDescData []byte
++)
++
++func file_app_edgepilot_control_proto_rawDescGZIP() []byte {
++	file_app_edgepilot_control_proto_rawDescOnce.Do(func() {
++		file_app_edgepilot_control_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_app_edgepilot_control_proto_rawDesc), len(file_app_edgepilot_control_proto_rawDesc)))
++	})
++	return file_app_edgepilot_control_proto_rawDescData
++}
++
++var file_app_edgepilot_control_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
++var file_app_edgepilot_control_proto_goTypes = []any{
++	(*Config)(nil),       // 0: xray.app.edgepilot.v1.Config
++	(*Empty)(nil),        // 1: xray.app.edgepilot.v1.Empty
++	(*OutboundTags)(nil), // 2: xray.app.edgepilot.v1.OutboundTags
++	(*ManagedJSON)(nil),  // 3: xray.app.edgepilot.v1.ManagedJSON
++}
++var file_app_edgepilot_control_proto_depIdxs = []int32{
++	1, // 0: xray.app.edgepilot.v1.Control.ListOutboundTags:input_type -> xray.app.edgepilot.v1.Empty
++	3, // 1: xray.app.edgepilot.v1.Control.AddOutbound:input_type -> xray.app.edgepilot.v1.ManagedJSON
++	3, // 2: xray.app.edgepilot.v1.Control.ReplaceRouting:input_type -> xray.app.edgepilot.v1.ManagedJSON
++	2, // 3: xray.app.edgepilot.v1.Control.ListOutboundTags:output_type -> xray.app.edgepilot.v1.OutboundTags
++	1, // 4: xray.app.edgepilot.v1.Control.AddOutbound:output_type -> xray.app.edgepilot.v1.Empty
++	1, // 5: xray.app.edgepilot.v1.Control.ReplaceRouting:output_type -> xray.app.edgepilot.v1.Empty
++	3, // [3:6] is the sub-list for method output_type
++	0, // [0:3] is the sub-list for method input_type
++	0, // [0:0] is the sub-list for extension type_name
++	0, // [0:0] is the sub-list for extension extendee
++	0, // [0:0] is the sub-list for field type_name
++}
++
++func init() { file_app_edgepilot_control_proto_init() }
++func file_app_edgepilot_control_proto_init() {
++	if File_app_edgepilot_control_proto != nil {
++		return
++	}
++	type x struct{}
++	out := protoimpl.TypeBuilder{
++		File: protoimpl.DescBuilder{
++			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
++			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_edgepilot_control_proto_rawDesc), len(file_app_edgepilot_control_proto_rawDesc)),
++			NumEnums:      0,
++			NumMessages:   4,
++			NumExtensions: 0,
++			NumServices:   1,
++		},
++		GoTypes:           file_app_edgepilot_control_proto_goTypes,
++		DependencyIndexes: file_app_edgepilot_control_proto_depIdxs,
++		MessageInfos:      file_app_edgepilot_control_proto_msgTypes,
++	}.Build()
++	File_app_edgepilot_control_proto = out.File
++	file_app_edgepilot_control_proto_goTypes = nil
++	file_app_edgepilot_control_proto_depIdxs = nil
++}
+diff --git a/app/edgepilot/control.proto b/app/edgepilot/control.proto
+new file mode 100644
+index 0000000..dcf2e5b
+--- /dev/null
++++ b/app/edgepilot/control.proto
+@@ -0,0 +1,16 @@
++syntax = "proto3";
++
++package xray.app.edgepilot.v1;
++option go_package = "github.com/xtls/xray-core/app/edgepilot";
++
++message Config {}
++message Empty {}
++message OutboundTags { repeated string tags = 1; }
++message ManagedJSON { bytes json = 1; }
++
++// Dedicated loopback service. Writes do not replace independent readback.
++service Control {
++  rpc ListOutboundTags(Empty) returns (OutboundTags);
++  rpc AddOutbound(ManagedJSON) returns (Empty);
++  rpc ReplaceRouting(ManagedJSON) returns (Empty);
++}
+diff --git a/app/edgepilot/control_grpc.pb.go b/app/edgepilot/control_grpc.pb.go
+new file mode 100644
+index 0000000..eadb1a2
+--- /dev/null
++++ b/app/edgepilot/control_grpc.pb.go
+@@ -0,0 +1,201 @@
++// Code generated by protoc-gen-go-grpc. DO NOT EDIT.
++// versions:
++// - protoc-gen-go-grpc v1.6.2
++// - protoc             (unknown)
++// source: app/edgepilot/control.proto
++
++package edgepilot
++
++import (
++	context "context"
++	grpc "google.golang.org/grpc"
++	codes "google.golang.org/grpc/codes"
++	status "google.golang.org/grpc/status"
++)
++
++// This is a compile-time assertion to ensure that this generated file
++// is compatible with the grpc package it is being compiled against.
++// Requires gRPC-Go v1.64.0 or later.
++const _ = grpc.SupportPackageIsVersion9
++
++const (
++	Control_ListOutboundTags_FullMethodName = "/xray.app.edgepilot.v1.Control/ListOutboundTags"
++	Control_AddOutbound_FullMethodName      = "/xray.app.edgepilot.v1.Control/AddOutbound"
++	Control_ReplaceRouting_FullMethodName   = "/xray.app.edgepilot.v1.Control/ReplaceRouting"
++)
++
++// ControlClient is the client API for Control service.
++//
++// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
++//
++// Dedicated loopback service. Writes do not replace independent readback.
++type ControlClient interface {
++	ListOutboundTags(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*OutboundTags, error)
++	AddOutbound(ctx context.Context, in *ManagedJSON, opts ...grpc.CallOption) (*Empty, error)
++	ReplaceRouting(ctx context.Context, in *ManagedJSON, opts ...grpc.CallOption) (*Empty, error)
++}
++
++type controlClient struct {
++	cc grpc.ClientConnInterface
++}
++
++func NewControlClient(cc grpc.ClientConnInterface) ControlClient {
++	return &controlClient{cc}
++}
++
++func (c *controlClient) ListOutboundTags(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*OutboundTags, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(OutboundTags)
++	err := c.cc.Invoke(ctx, Control_ListOutboundTags_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *controlClient) AddOutbound(ctx context.Context, in *ManagedJSON, opts ...grpc.CallOption) (*Empty, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(Empty)
++	err := c.cc.Invoke(ctx, Control_AddOutbound_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *controlClient) ReplaceRouting(ctx context.Context, in *ManagedJSON, opts ...grpc.CallOption) (*Empty, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(Empty)
++	err := c.cc.Invoke(ctx, Control_ReplaceRouting_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// ControlServer is the server API for Control service.
++// All implementations must embed UnimplementedControlServer
++// for forward compatibility.
++//
++// Dedicated loopback service. Writes do not replace independent readback.
++type ControlServer interface {
++	ListOutboundTags(context.Context, *Empty) (*OutboundTags, error)
++	AddOutbound(context.Context, *ManagedJSON) (*Empty, error)
++	ReplaceRouting(context.Context, *ManagedJSON) (*Empty, error)
++	mustEmbedUnimplementedControlServer()
++}
++
++// UnimplementedControlServer must be embedded to have
++// forward compatible implementations.
++//
++// NOTE: this should be embedded by value instead of pointer to avoid a nil
++// pointer dereference when methods are called.
++type UnimplementedControlServer struct{}
++
++func (UnimplementedControlServer) ListOutboundTags(context.Context, *Empty) (*OutboundTags, error) {
++	return nil, status.Error(codes.Unimplemented, "method ListOutboundTags not implemented")
++}
++func (UnimplementedControlServer) AddOutbound(context.Context, *ManagedJSON) (*Empty, error) {
++	return nil, status.Error(codes.Unimplemented, "method AddOutbound not implemented")
++}
++func (UnimplementedControlServer) ReplaceRouting(context.Context, *ManagedJSON) (*Empty, error) {
++	return nil, status.Error(codes.Unimplemented, "method ReplaceRouting not implemented")
++}
++func (UnimplementedControlServer) mustEmbedUnimplementedControlServer() {}
++func (UnimplementedControlServer) testEmbeddedByValue()                 {}
++
++// UnsafeControlServer may be embedded to opt out of forward compatibility for this service.
++// Use of this interface is not recommended, as added methods to ControlServer will
++// result in compilation errors.
++type UnsafeControlServer interface {
++	mustEmbedUnimplementedControlServer()
++}
++
++func RegisterControlServer(s grpc.ServiceRegistrar, srv ControlServer) {
++	// If the following call panics, it indicates UnimplementedControlServer was
++	// embedded by pointer and is nil.  This will cause panics if an
++	// unimplemented method is ever invoked, so we test this at initialization
++	// time to prevent it from happening at runtime later due to I/O.
++	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
++		t.testEmbeddedByValue()
++	}
++	s.RegisterService(&Control_ServiceDesc, srv)
++}
++
++func _Control_ListOutboundTags_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(ControlServer).ListOutboundTags(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: Control_ListOutboundTags_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(ControlServer).ListOutboundTags(ctx, req.(*Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _Control_AddOutbound_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(ManagedJSON)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(ControlServer).AddOutbound(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: Control_AddOutbound_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(ControlServer).AddOutbound(ctx, req.(*ManagedJSON))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _Control_ReplaceRouting_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(ManagedJSON)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(ControlServer).ReplaceRouting(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: Control_ReplaceRouting_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(ControlServer).ReplaceRouting(ctx, req.(*ManagedJSON))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++// Control_ServiceDesc is the grpc.ServiceDesc for Control service.
++// It's only intended for direct use with grpc.RegisterService,
++// and not to be introspected or modified (even as a copy)
++var Control_ServiceDesc = grpc.ServiceDesc{
++	ServiceName: "xray.app.edgepilot.v1.Control",
++	HandlerType: (*ControlServer)(nil),
++	Methods: []grpc.MethodDesc{
++		{
++			MethodName: "ListOutboundTags",
++			Handler:    _Control_ListOutboundTags_Handler,
++		},
++		{
++			MethodName: "AddOutbound",
++			Handler:    _Control_AddOutbound_Handler,
++		},
++		{
++			MethodName: "ReplaceRouting",
++			Handler:    _Control_ReplaceRouting_Handler,
++		},
++	},
++	Streams:  []grpc.StreamDesc{},
++	Metadata: "app/edgepilot/control.proto",
++}
+diff --git a/core/core.go b/core/core.go
+index b7d5b61..cdac936 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -70,5 +70,6 @@ func VersionStatement() []string {
+ 		intro,
+ 		"EdgePilot readback v1",
+ 		"EdgePilot dual ingress v1",
++		"EdgePilot control v1",
+ 	}
+ }
+diff --git a/infra/conf/api.go b/infra/conf/api.go
+index dca3491..92efc06 100644
+--- a/infra/conf/api.go
++++ b/infra/conf/api.go
+@@ -1,9 +1,11 @@
+ package conf
+ 
+ import (
++	"net/netip"
+ 	"strings"
+ 
+ 	"github.com/xtls/xray-core/app/commander"
++	"github.com/xtls/xray-core/app/edgepilot"
+ 	loggerservice "github.com/xtls/xray-core/app/log/command"
+ 	observatoryservice "github.com/xtls/xray-core/app/observatory/command"
+ 	handlerservice "github.com/xtls/xray-core/app/proxyman/command"
+@@ -27,6 +29,12 @@ func (c *APIConfig) Build() (*commander.Config, error) {
+ 	services := make([]*serial.TypedMessage, 0, 16)
+ 	for _, s := range c.Services {
+ 		switch strings.ToLower(s) {
++		case "edgepilotcontrol":
++			addr, err := netip.ParseAddrPort(c.Listen)
++			if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 || c.Tag != "nf.api" {
++				return nil, errors.New("EdgePilot control requires dedicated loopback API")
++			}
++			services = append(services, serial.ToTypedMessage(&edgepilot.Config{}))
+ 		case "reflectionservice":
+ 			services = append(services, serial.ToTypedMessage(&commander.ReflectionConfig{}))
+ 		case "handlerservice":
+diff --git a/main/distro/all/all.go b/main/distro/all/all.go
+index 840d0e1..ed3ec72 100644
+--- a/main/distro/all/all.go
++++ b/main/distro/all/all.go
+@@ -10,6 +10,7 @@ import (
+ 
+ 	// Default commander and all its services. This is an optional feature.
+ 	_ "github.com/xtls/xray-core/app/commander"
++	_ "github.com/xtls/xray-core/app/edgepilot/command"
+ 	_ "github.com/xtls/xray-core/app/log/command"
+ 	_ "github.com/xtls/xray-core/app/proxyman/command"
+ 	_ "github.com/xtls/xray-core/app/stats/command"

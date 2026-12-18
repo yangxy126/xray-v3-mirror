@@ -89,7 +89,7 @@ jobs:
           unzip -q upstream.zip
           mv "Xray-core-$XRAY_COMMIT" upstream
           git -C upstream init -q
-          for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch -runtime.patch; do
+          for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch -runtime.patch -control.patch; do
             git -C upstream apply --whitespace=error "$patch_dir/$version$suffix"
           done
           printf 'release=%s\n' "$release" >> "$GITHUB_OUTPUT"
@@ -122,7 +122,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go test -pgo=off ./app/dispatcher ./app/proxyman/outbound ./app/router ./app/router/command \
+          go test -pgo=off ./app/edgepilot/command ./app/dispatcher ./app/proxyman/outbound ./app/router ./app/router/command \
             ./app/stats/command ./app/observatory/burst ./app/observatory/command ./infra/conf
           go test -pgo=off -run 'TestEdgePilot|Test_ListenXHAndDial$|Test(MaxConnections|GetExistingXmuxClient|CMaxReuseTimes)' \
             ./app/proxyman/outbound ./transport/internet/splithttp ./transport/internet/tls
@@ -150,6 +150,8 @@ jobs:
           grep -aFq 'fallbackDestinations' "$binary"
           grep -Fxq 'EdgePilot readback v1' <<< "$version_output"
           grep -Fxq 'EdgePilot dual ingress v1' <<< "$version_output"
+          grep -Fxq 'EdgePilot control v1' <<< "$version_output"
+          grep -aFq 'ListOutboundTags' "$binary"
           grep -aFq 'GetEdgePilotRules' "$binary"
           grep -aFq 'GetEdgePilotBurstStatus' "$binary"
           grep -aFq 'completed_unix_nano' "$binary"
@@ -172,7 +174,7 @@ jobs:
               --arg rules_commit "$RULES_COMMIT" --arg asset "$asset" \
               '{xray_version: $version, revision: $revision, upstream_commit: $upstream_commit, rules_commit: $rules_commit,
                 asset: $asset, os: "linux", arch: "amd64", goamd64: "v3",
-                patches: ["business-session-drain", "burst-fallback"], readback: 1}' > xray-release.json
+                patches: ["business-session-drain", "burst-fallback", "burst-rounds", "readback", "runtime", "control"], readback: 1, control: 1}' > xray-release.json
           )
           if [[ -n "$AUTO_RELEASE" ]]; then
             cp -R "$XRAY_PATCH_DIR" dist/patchset
@@ -228,4 +230,4 @@ jobs:
           gh release create "$tag" "dist/$asset" "dist/$asset.sha256" dist/xray-release.json \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
             --title "EdgePilot Xray $XRAY_RELEASE (Linux amd64 v3)" \
-            --notes "Xray-core ${XRAY_RELEASE#v} with EdgePilot business-session drain, Burst probes, native readback v1, and dual ingress. See xray-release.json for source commits."
+            --notes "Xray-core ${XRAY_RELEASE#v} with EdgePilot business-session drain, Burst probes, native readback v1, dual ingress and EdgePilot control v1 (ListOutboundTags, AddOutbound, ReplaceRouting). See xray-release.json for source commits."

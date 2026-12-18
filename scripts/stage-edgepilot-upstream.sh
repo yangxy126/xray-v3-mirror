@@ -14,12 +14,12 @@ if [[ ! -d "patches/$release" || "${VERIFY_ONLY:-false}" == true ]]; then
     candidate="${candidate##*/}"
     base="${candidate%%-r*}"
     if [[ "$(printf '%s\n' "$release" "$base" | sort -V | tail -1)" == "$release" &&
-          -f "$dir$base-readback.patch" ]]; then
+          -f "$dir$base-control.patch" ]]; then
       candidates+=("$candidate")
     fi
   done
   if (( ${#candidates[@]} == 0 )); then
-    echo "::error::No EdgePilot patch set with native readback is available for $release."
+    echo "::error::No EdgePilot patch set with EdgePilot control v1 is available for $release."
     exit 1
   fi
   source_release=$(printf '%s\n' "${candidates[@]}" | sort -V | tail -1)
@@ -38,7 +38,7 @@ elif [[ "$source_release" == "$release" ]]; then
 fi
 
 mkdir -p "$output"
-for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch -runtime.patch; do
+for suffix in .patch -burst-fallback.patch -burst-rounds.patch -readback.patch -runtime.patch -control.patch; do
   cp "$source_dir/$source_base$suffix" "$output/$release$suffix"
 done
 cat > "$output/sources.env" <<EOF
